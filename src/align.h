@@ -10,38 +10,18 @@
 
 namespace actoralign {
 
-enum class Gaps {
-  Linear,
-  Affine,
+enum class AlignmentMode : u8 {
+  // Interior restart, free boundaries, best cell anywhere.
+  Local,
+  // Penalized query/target boundaries, bottom-right endpoint.
+  Global,
+  // Free boundaries without restart, best query or target end edge.
+  SemiGlobalOverlap,
+  // The entire query is fixed; target prefix and suffix are free.
+  SemiGlobalQueryFixed,
+  // The entire target is fixed; query prefix and suffix are free.
+  SemiGlobalTargetFixed,
 };
-
-enum class AlignFlags : u32 {
-  Local = 0,
-  RequireQueryBegin = 1U << 0,
-  RequireQueryEnd = 1U << 1,
-  RequireTargetBegin = 1U << 2,
-  RequireTargetEnd = 1U << 3,
-  Global = (1U << 0) | (1U << 1) | (1U << 2) | (1U << 3),
-};
-
-[[nodiscard]] constexpr AlignFlags operator|(AlignFlags lhs,
-                                             AlignFlags rhs) noexcept {
-  return static_cast<AlignFlags>(static_cast<u32>(lhs) | static_cast<u32>(rhs));
-}
-
-[[nodiscard]] constexpr AlignFlags operator&(AlignFlags lhs,
-                                             AlignFlags rhs) noexcept {
-  return static_cast<AlignFlags>(static_cast<u32>(lhs) & static_cast<u32>(rhs));
-}
-
-constexpr AlignFlags &operator|=(AlignFlags &lhs, AlignFlags rhs) noexcept {
-  return lhs = lhs | rhs;
-}
-
-[[nodiscard]] constexpr bool has_flag(AlignFlags flags,
-                                      AlignFlags flag) noexcept {
-  return (flags & flag) == flag;
-}
 
 struct Alignment {
   u32 query_begin;
@@ -55,12 +35,21 @@ struct Alignment {
   usize cigar_count;
 };
 
+// The score and DP endpoint selected by a scoring kernel. Coordinates are
+// half-open sequence offsets: (0, 0) is the empty alignment and
+// (query.size(), target.size()) is the global endpoint.
+struct AlignmentScore {
+  u32 query_end;
+  u32 target_end;
+  i32 score;
+};
+
 struct AlignResult {
   std::vector<Alignment> alignments;
   std::vector<CigarOp> cigar_ops;
 };
 
 AlignResult align(std::span<const SequencePair> pairs,
-                  const ScoreScheme &scoring, AlignFlags flags, Arena &arena);
+                  const ScoreScheme &scoring, AlignmentMode mode, Arena &arena);
 
 } // namespace actoralign

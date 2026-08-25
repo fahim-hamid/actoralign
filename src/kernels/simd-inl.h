@@ -1,0 +1,66 @@
+#if defined(ACTORALIGN_KERNELS_SIMD_INL_) == defined(HWY_TARGET_TOGGLE)
+#ifdef ACTORALIGN_KERNELS_SIMD_INL_
+#undef ACTORALIGN_KERNELS_SIMD_INL_
+#else
+#define ACTORALIGN_KERNELS_SIMD_INL_
+#endif
+
+#include "kernels/common.h"
+
+HWY_BEFORE_NAMESPACE();
+namespace actoralign::HWY_NAMESPACE {
+
+namespace hn = hwy::HWY_NAMESPACE;
+
+template <typename Score> struct LaneOps {
+  using D = hn::ScalableTag<Score>;
+  using V = hn::Vec<D>;
+  using D8 = hn::Rebind<u8, D>;
+  using V8 = hn::Vec<D8>;
+  using DI8 = hn::Rebind<i8, D>;
+
+  D d;
+  D8 d8;
+  DI8 di8;
+  kernels::KernelParams<Score> params;
+  V open;
+  V extend;
+  V neg_inf;
+  hn::Vec<hn::ScalableTag<i8>> table;
+
+  LaneOps(const ScoreScheme &scoring, AlignmentMode mode)
+      : params(kernels::make_params<Score>(scoring, mode)),
+        open(hn::Set(d, params.open)), extend(hn::Set(d, params.extend)),
+        neg_inf(hn::Set(d, params.neg_inf)),
+        table(hn::LoadDup128(hn::ScalableTag<i8>{},
+                             params.substitutions.data())) {}
+
+  [[nodiscard]] HWY_INLINE V add(V lhs, V rhs) const noexcept {
+    if constexpr (std::is_same_v<Score, i16>) {
+      return hn::SaturatedAdd(lhs, rhs);
+    }
+    return hn::Add(lhs, rhs);
+  }
+
+  [[nodiscard]] HWY_INLINE V gap(V adjacent, V previous) const noexcept {
+    return hn::Max(add(adjacent, open), add(previous, extend));
+  }
+
+  template <bool Local>
+  [[nodiscard]] HWY_INLINE V clamp(V score) const noexcept {
+    if constexpr (Local && std::is_same_v<Score, i32>) {
+      return hn::Max(score, hn::Zero(d));
+    }
+    return score;
+  }
+
+  [[nodiscard]] HWY_INLINE V substitution(V8 query, V8 target) const noexcept {
+    const V8 indices = hn::Xor(query, target);
+    const auto scores = hn::BitCast(di8, hn::TableLookupBytes(table, indices));
+    return hn::PromoteTo(d, scores);
+  }
+};
+
+} // namespace actoralign::HWY_NAMESPACE
+HWY_AFTER_NAMESPACE();
+#endif

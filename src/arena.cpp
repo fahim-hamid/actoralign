@@ -1,5 +1,6 @@
 #include "arena.h"
 
+#include <algorithm>
 #include <bit>
 #include <cerrno>
 #include <cstdio>
@@ -14,6 +15,17 @@
 #endif
 
 namespace actoralign {
+
+namespace {
+constexpr usize default_reservation() {
+  if constexpr (sizeof(void *) >= 8) {
+    return usize{64} << 30;
+  }
+  return usize{512} << 20;
+}
+} // namespace
+
+Arena::Arena() : Arena(default_reservation()) {}
 
 Arena::Arena(usize reserve_size) {
 #ifdef _WIN32
@@ -95,10 +107,11 @@ void *Arena::allocate_bytes(usize size, usize alignment) {
 
   void *allocation = base_ + aligned_offset;
   offset_ = end;
+  peak_ = std::max(peak_, offset_);
   return allocation;
 }
 
-void Arena::rewind(usize marker) {
+void Arena::rewind(usize marker) noexcept {
   if (marker > offset_) {
     std::print(stderr, "Arena: invalid rewind marker {} (current {})\n", marker,
                offset_);

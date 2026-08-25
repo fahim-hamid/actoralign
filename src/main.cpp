@@ -34,10 +34,13 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  ScoreScheme scoring = ScoreScheme::simple_linear(2, -1, -2);
+  auto scoring = ScoreScheme::simple_linear(2, -1, -2);
+  if (!scoring) {
+    std::fprintf(stderr, "error: invalid scoring scheme\n");
+    return 1;
+  }
 
-  Batches batches =
-      batch(*query, *target, {.max_batch_size = max_batch_size});
+  Batches batches = batch(*query, *target, {.max_batch_size = max_batch_size});
 
   // for (auto batch : batches) {
   //     align(....)

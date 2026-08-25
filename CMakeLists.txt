@@ -23,10 +23,9 @@ FetchContent_Declare(
 
 FetchContent_MakeAvailable(CLI11 highway)
 
-add_executable(actoralign
+add_library(actoralign_lib
   src/arena.cpp
   src/batch.cpp
-  src/main.cpp
   src/score.cpp
   src/store.cpp
 
@@ -37,6 +36,20 @@ add_executable(actoralign
   src/kernels/striped.cpp
 )
 
+target_compile_features(actoralign_lib PUBLIC cxx_std_23)
+target_link_libraries(actoralign_lib PUBLIC hwy)
+target_include_directories(actoralign_lib PUBLIC src/)
+
+add_executable(actoralign src/main.cpp)
 target_compile_features(actoralign PRIVATE cxx_std_23)
-target_link_libraries(actoralign PRIVATE hwy CLI11::CLI11)
-target_include_directories(actoralign PRIVATE src/)
+target_link_libraries(actoralign PRIVATE actoralign_lib CLI11::CLI11)
+
+enable_testing()
+add_executable(kernel_test tests/kernel_test.cpp)
+target_compile_features(kernel_test PRIVATE cxx_std_23)
+target_link_libraries(kernel_test PRIVATE actoralign_lib)
+add_test(NAME kernel_test COMMAND kernel_test)
+
+add_executable(kernel_bench benchmarks/kernel_bench.cpp)
+target_compile_features(kernel_bench PRIVATE cxx_std_23)
+target_link_libraries(kernel_bench PRIVATE actoralign_lib)
