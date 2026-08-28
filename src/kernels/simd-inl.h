@@ -26,12 +26,15 @@ template <typename Score> struct LaneOps {
   V open;
   V extend;
   V neg_inf;
+  // Equal open/extend penalties collapse the affine recurrence to one state.
+  bool linear_gap;
   hn::Vec<hn::ScalableTag<i8>> table;
 
   LaneOps(const ScoreScheme &scoring, AlignmentMode mode)
       : params(kernels::make_params<Score>(scoring, mode)),
         open(hn::Set(d, params.open)), extend(hn::Set(d, params.extend)),
         neg_inf(hn::Set(d, params.neg_inf)),
+        linear_gap(params.open == params.extend),
         table(hn::LoadDup128(hn::ScalableTag<i8>{},
                              params.substitutions.data())) {}
 

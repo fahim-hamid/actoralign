@@ -127,17 +127,22 @@ int main() {
   }
 
   const ScoreScheme scoring = *ScoreScheme::make(2, -1, -3, -1);
+  const ScoreScheme linear_scoring = *ScoreScheme::simple_linear(2, -1, -2);
+  const std::array block_schemes{scoring, linear_scoring};
   for (const usize query_length : {usize{1023}, usize{1024}, usize{1025}}) {
     const auto query_storage = sequence(query_length, 771U);
     const auto target_storage = sequence(7, 991U);
     const std::array<Sequence, 1> targets{Sequence{target_storage}};
-    for (const AlignmentMode mode : modes) {
-      std::array<AlignmentScore, 1> expected{};
-      std::array<AlignmentScore, 1> actual{};
-      scalar(query_storage, targets, scoring, expected, mode, arena);
-      scan<i32>(query_storage, targets, scoring, actual, mode, arena);
-      check_equal("scan-block-i32", mode, query_length, target_storage.size(),
-                  scoring, expected[0], actual[0]);
+    for (const ScoreScheme &block_scoring : block_schemes) {
+      for (const AlignmentMode mode : modes) {
+        std::array<AlignmentScore, 1> expected{};
+        std::array<AlignmentScore, 1> actual{};
+        scalar(query_storage, targets, block_scoring, expected, mode, arena);
+        scan<i32>(query_storage, targets, block_scoring, actual, mode, arena);
+        check_equal("scan-block-i32", mode, query_length,
+                    target_storage.size(), block_scoring, expected[0],
+                    actual[0]);
+      }
     }
   }
 
@@ -150,21 +155,32 @@ int main() {
   for (const auto &target : target_storage) {
     targets.emplace_back(target);
   }
-  for (const AlignmentMode mode : modes) {
-    std::vector<AlignmentScore> expected(targets.size());
-    std::vector<AlignmentScore> actual(targets.size());
-    scalar(query_storage, targets, scoring, expected, mode, arena);
-    interseq<i16>(query_storage, targets, scoring, actual, mode, arena);
-    for (usize index = 0; index < targets.size(); ++index) {
-      check_equal("interseq-batch-i16", mode, query_storage.size(),
-                  targets[index].size(), scoring, expected[index],
-                  actual[index]);
-    }
-    interseq<i32>(query_storage, targets, scoring, actual, mode, arena);
-    for (usize index = 0; index < targets.size(); ++index) {
-      check_equal("interseq-batch-i32", mode, query_storage.size(),
-                  targets[index].size(), scoring, expected[index],
-                  actual[index]);
+  for (const ScoreScheme &batch_scoring : block_schemes) {
+    for (const AlignmentMode mode : modes) {
+      std::vector<AlignmentScore> expected(targets.size());
+      std::vector<AlignmentScore> actual(targets.size());
+      scalar(query_storage, targets, batch_scoring, expected, mode, arena);
+      const auto check_batch = [&](const char *kernel) {
+        for (usize index = 0; index < targets.size(); ++index) {
+          check_equal(kernel, mode, query_storage.size(), targets[index].size(),
+                      batch_scoring, expected[index], actual[index]);
+        }
+      };
+
+      interseq<i16>(query_storage, targets, batch_scoring, actual, mode, arena);
+      check_batch("interseq-batch-i16");
+      interseq<i32>(query_storage, targets, batch_scoring, actual, mode, arena);
+      check_batch("interseq-batch-i32");
+      scan<i16>(query_storage, targets, batch_scoring, actual, mode, arena);
+      check_batch("scan-batch-i16");
+      scan<i32>(query_storage, targets, batch_scoring, actual, mode, arena);
+      check_batch("scan-batch-i32");
+      antidiagonal<i16>(query_storage, targets, batch_scoring, actual, mode,
+                        arena);
+      check_batch("antidiagonal-batch-i16");
+      antidiagonal<i32>(query_storage, targets, batch_scoring, actual, mode,
+                        arena);
+      check_batch("antidiagonal-batch-i32");
     }
   }
 

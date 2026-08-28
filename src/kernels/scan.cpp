@@ -27,7 +27,7 @@ template <typename Score> struct ScanState {
   std::span<Score> gap_state;
 };
 
-template <typename Score, bool Local>
+template <typename Score, bool Local, bool Linear>
 HWY_INLINE typename LaneOps<Score>::V
 scan_column(ScanState<Score> &state, const u8 *HWY_RESTRICT query_keys,
             Score top_left, Score top_query_gap, usize bottom_index,
@@ -46,12 +46,21 @@ scan_column(ScanState<Score> &state, const u8 *HWY_RESTRICT query_keys,
     const auto substitution =
         ops.substitution(hn::LoadU(ops.d8, query_keys + offset), target_key);
     const auto diagonal_score = ops.add(diagonal, substitution);
-    const auto target_gap =
-        ops.gap(north, hn::LoadU(ops.d, state.gap_state.data() + offset));
-    hn::StoreU(target_gap, ops.d, state.gap_state.data() + offset);
+    typename LaneOps<Score>::V target_gap;
+    if constexpr (Linear) {
+      target_gap = ops.add(north, ops.open);
+    } else {
+      target_gap =
+          ops.gap(north, hn::LoadU(ops.d, state.gap_state.data() + offset));
+      hn::StoreU(target_gap, ops.d, state.gap_state.data() + offset);
+    }
     score = ops.template clamp<Local>(
         hn::Max(diagonal_score, hn::Max(target_gap, query_gap)));
-    query_gap = ops.gap(score, query_gap);
+    if constexpr (Linear) {
+      query_gap = ops.add(score, ops.open);
+    } else {
+      query_gap = ops.gap(score, query_gap);
+    }
     hn::StoreU(score, ops.d, state.intermediate.data() + offset);
     diagonal = north;
   }
@@ -80,7 +89,11 @@ scan_column(ScanState<Score> &state, const u8 *HWY_RESTRICT query_keys,
     if constexpr (Local) {
       column_best = hn::Max(column_best, score);
     }
-    carry = ops.gap(score, carry);
+    if constexpr (Linear) {
+      carry = ops.add(score, ops.open);
+    } else {
+      carry = ops.gap(score, carry);
+    }
     if (bottom_query_gap != nullptr &&
         segment == bottom_index % state.segments) {
       *bottom_query_gap = hn::ExtractLane(carry, bottom_index / state.segments);
@@ -88,6 +101,22 @@ scan_column(ScanState<Score> &state, const u8 *HWY_RESTRICT query_keys,
   }
   std::swap(state.previous, state.current);
   return column_best;
+}
+
+template <typename Score, bool Local>
+HWY_INLINE typename LaneOps<Score>::V scan_column_dispatch(
+    ScanState<Score> &state, const u8 *HWY_RESTRICT query_keys, Score top_left,
+    Score top_query_gap, usize bottom_index, Score *bottom_query_gap,
+    typename LaneOps<Score>::V8 target_key,
+    const LaneOps<Score> &ops) noexcept {
+  if (ops.linear_gap) {
+    return scan_column<Score, Local, true>(
+        state, query_keys, top_left, top_query_gap, bottom_index,
+        bottom_query_gap, target_key, ops);
+  }
+  return scan_column<Score, Local, false>(
+      state, query_keys, top_left, top_query_gap, bottom_index,
+      bottom_query_gap, target_key, ops);
 }
 
 template <typename Score>
@@ -129,7 +158,7 @@ void scan_kernel(Sequence query, std::span<const Sequence> targets,
       .previous = arena.allocate_span<Score>(values),
       .current = arena.allocate_span<Score>(values),
       .intermediate = arena.allocate_span<Score>(values),
-      .gap_state = arena.allocate_span<Score>(values),
+      .gap_state = arena.allocate_span<Score>(ops.linear_gap ? 0 : values),
   };
   auto boundary =
       arena.allocate_span<Score>(blocks > 1 ? maximum_target + 1 : 0);
@@ -178,8 +207,10 @@ void scan_kernel(Sequence query, std::span<const Sequence> targets,
         state.previous[(local % segments) * lanes + local / segments] =
             ops.params.query_boundary(query_begin + local + 1);
       }
-      std::fill(state.gap_state.begin(), state.gap_state.end(),
-                ops.params.neg_inf);
+      if (!ops.linear_gap) {
+        std::fill(state.gap_state.begin(), state.gap_state.end(),
+                  ops.params.neg_inf);
+      }
 
       Score top_left = blocks > 1 ? boundary[0] : ops.params.target_boundary(0);
       for (usize target_position = 1; target_position <= target.size();
@@ -201,10 +232,10 @@ void scan_kernel(Sequence query, std::span<const Sequence> targets,
             hn::Set(ops.d8, kernels::target_key(target[target_position - 1]));
         const auto column_best =
             mode == AlignmentMode::Local
-                ? scan_column<Score, true>(
+                ? scan_column_dispatch<Score, true>(
                       state, packed_query.data() + block * values, top_left,
                       top_gap, bottom_index, bottom_gap, target_vector, ops)
-                : scan_column<Score, false>(
+                : scan_column_dispatch<Score, false>(
                       state, packed_query.data() + block * values, top_left,
                       top_gap, bottom_index, bottom_gap, target_vector, ops);
         const Score bottom = state.previous[bottom_offset];
