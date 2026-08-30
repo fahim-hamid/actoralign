@@ -13,7 +13,6 @@ struct BatchConfig {
 
 struct BatchInfo {
   usize first_pair;
-  // Exclusive.
   usize last_pair;
 };
 
@@ -25,4 +24,4 @@ struct Batches {
 Batches batch(const SequenceStore &queries, const SequenceStore &targets,
               BatchConfig config);
 
-} // namespace actoralign
+}

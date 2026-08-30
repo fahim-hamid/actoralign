@@ -87,4 +87,4 @@ Batches batch(const SequenceStore &queries, const SequenceStore &targets,
   return result;
 }
 
-} // namespace actoralign
+}

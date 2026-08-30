@@ -42,8 +42,4 @@ int main(int argc, char **argv) {
 
   Batches batches = batch(*query, *target, {.max_batch_size = max_batch_size});
 
-  // for (auto batch : batches) {
-  //     align(....)
-  //     span<>
-  // }
 }

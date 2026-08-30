@@ -274,8 +274,8 @@ void antidiagonal_kernel(Sequence query, std::span<const Sequence> targets,
   }
 }
 
-} // namespace HWY_NAMESPACE
-} // namespace actoralign
+}
+}
 HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
@@ -300,5 +300,5 @@ template void antidiagonal<i16>(Sequence, std::span<const Sequence>,
 template void antidiagonal<i32>(Sequence, std::span<const Sequence>,
                                 const ScoreScheme &, std::span<AlignmentScore>,
                                 AlignmentMode, Arena &);
-} // namespace actoralign
+}
 #endif

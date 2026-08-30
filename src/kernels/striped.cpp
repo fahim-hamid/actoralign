@@ -62,9 +62,6 @@ correct_segment(usize segment, usize lanes, Score *HWY_RESTRICT current,
   const auto extended = ops.add(insertion, ops.extend);
   const auto opened = ops.add(score, ops.open);
   insertion = hn::Max(extended, opened);
-  // With free extension, an equal insertion can still reach a later cell
-  // whose current score is lower. Negative extension makes equality safely
-  // dominated by opening at this cell.
   const auto propagate = ops.params.extend == 0
                              ? hn::Not(hn::Gt(opened, extended))
                              : hn::Gt(extended, opened);
@@ -236,8 +233,8 @@ void striped_kernel(Sequence query, std::span<const Sequence> targets,
   }
 }
 
-} // namespace HWY_NAMESPACE
-} // namespace actoralign
+}
+}
 HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
@@ -264,5 +261,5 @@ template void striped<i32>(Sequence, std::span<const Sequence>,
                            const ScoreScheme &, std::span<AlignmentScore>,
                            AlignmentMode, Arena &);
 
-} // namespace actoralign
+}
 #endif

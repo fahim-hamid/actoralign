@@ -23,7 +23,7 @@ constexpr usize default_reservation() {
   }
   return usize{512} << 20;
 }
-} // namespace
+}
 
 Arena::Arena() : Arena(default_reservation()) {}
 
@@ -144,4 +144,4 @@ void Arena::commit_to(usize required_size) {
   committed_ = new_committed;
 }
 
-} // namespace actoralign
+}

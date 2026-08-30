@@ -5,11 +5,12 @@
 #include "base.h"
 #include "cigar.h"
 
-#include <vector>
-
 namespace actoralign {
 
-void traceback(Sequence query, Sequence target, const Alignment& scores, Arena& arena, CigarSequence& cigar);
+[[nodiscard]] bool traceback(Sequence query, Sequence target,
+                             AlignmentScore endpoint,
+                             const ScoreScheme &scoring, AlignmentMode mode,
+                             Arena &arena, Alignment &alignment,
+                             CigarSequence &cigar);
 
-};
-
+}

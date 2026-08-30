@@ -91,4 +91,4 @@ SequenceStore::from_fasta(std::string_view path) {
   return store;
 }
 
-} // namespace actoralign
+}

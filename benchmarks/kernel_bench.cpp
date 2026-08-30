@@ -200,7 +200,7 @@ void run_case(std::string_view version, usize query_length, usize target_length,
 #endif
 }
 
-} // namespace
+}
 
 int main(int argc, char **argv) {
   const double minimum_seconds = argc > 1 ? std::atof(argv[1]) : 0.15;

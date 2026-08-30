@@ -27,4 +27,4 @@ ScoreScheme::simple_linear(i8 match, i8 mismatch, i8 gap) {
   return make(match, mismatch, gap, gap);
 }
 
-} // namespace actoralign
+}

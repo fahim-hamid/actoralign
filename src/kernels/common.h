@@ -148,4 +148,4 @@ finish(const KernelParams<Score> &params, Candidate<Score> anywhere,
           params.decode(selected.score)};
 }
 
-} // namespace actoralign::kernels
+}

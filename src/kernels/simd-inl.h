@@ -26,7 +26,6 @@ template <typename Score> struct LaneOps {
   V open;
   V extend;
   V neg_inf;
-  // Equal open/extend penalties collapse the affine recurrence to one state.
   bool linear_gap;
   hn::Vec<hn::ScalableTag<i8>> table;
 
@@ -64,6 +63,6 @@ template <typename Score> struct LaneOps {
   }
 };
 
-} // namespace actoralign::HWY_NAMESPACE
+}
 HWY_AFTER_NAMESPACE();
 #endif

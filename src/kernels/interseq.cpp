@@ -59,7 +59,6 @@ interseq_block(Sequence query, const u8 *HWY_RESTRICT targets,
     typename LaneOps<Score>::V northwest[chains];
     typename LaneOps<Score>::V west[chains];
     typename LaneOps<Score>::V horizontal[chains];
-    // Keep global endpoint vectors out of the target loop's live set.
     typename LaneOps<Score>::V row_score[chains];
     typename LaneOps<Score>::V row_target[chains];
     const auto boundary =
@@ -291,8 +290,8 @@ void interseq_kernel(Sequence query, std::span<const Sequence> targets,
   }
 }
 
-} // namespace HWY_NAMESPACE
-} // namespace actoralign
+}
+}
 HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
@@ -317,5 +316,5 @@ template void interseq<i16>(Sequence, std::span<const Sequence>,
 template void interseq<i32>(Sequence, std::span<const Sequence>,
                             const ScoreScheme &, std::span<AlignmentScore>,
                             AlignmentMode, Arena &);
-} // namespace actoralign
+}
 #endif

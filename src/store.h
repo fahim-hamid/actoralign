@@ -14,14 +14,12 @@ struct SequenceId {
   u32 id;
 };
 
-// Storage for all sequences
 class SequenceStore {
 public:
   [[nodiscard]] usize size() const noexcept {
     return sequence_offsets_.size() - 1;
   }
 
-  // Returns an empty span if Sequence is not in store or invalid.
   [[nodiscard]] std::span<const Base>
   sequence(SequenceId handle) const noexcept {
     const usize id = handle.id;
@@ -58,11 +56,10 @@ public:
 private:
   SequenceStore() = default;
 
-  // Bases and headers of all sequences, stored contiguously.
   std::vector<Base> bases_;
   std::vector<char> headers_;
   std::vector<u32> sequence_offsets_;
   std::vector<u32> header_offsets_;
 };
 
-} // namespace actoralign
+}

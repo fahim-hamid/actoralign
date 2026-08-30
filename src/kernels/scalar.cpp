@@ -96,4 +96,4 @@ void scalar(Sequence query, std::span<const Sequence> targets,
   }
 }
 
-} // namespace actoralign
+}

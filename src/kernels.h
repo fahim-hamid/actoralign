@@ -30,4 +30,4 @@ void interseq(Sequence query, std::span<const Sequence> targets,
               const ScoreScheme &scoring, std::span<AlignmentScore> output,
               AlignmentMode mode, Arena &arena);
 
-} // namespace actoralign
+}

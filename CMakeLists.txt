@@ -28,6 +28,7 @@ add_library(actoralign_lib
   src/batch.cpp
   src/score.cpp
   src/store.cpp
+  src/traceback.cpp
 
   src/kernels/antidiagonal.cpp
   src/kernels/interseq.cpp
@@ -50,6 +51,15 @@ target_compile_features(kernel_test PRIVATE cxx_std_23)
 target_link_libraries(kernel_test PRIVATE actoralign_lib)
 add_test(NAME kernel_test COMMAND kernel_test)
 
+add_executable(traceback_test tests/traceback_test.cpp)
+target_compile_features(traceback_test PRIVATE cxx_std_23)
+target_link_libraries(traceback_test PRIVATE actoralign_lib)
+add_test(NAME traceback_test COMMAND traceback_test)
+
 add_executable(kernel_bench benchmarks/kernel_bench.cpp)
 target_compile_features(kernel_bench PRIVATE cxx_std_23)
 target_link_libraries(kernel_bench PRIVATE actoralign_lib)
+
+add_executable(traceback_bench benchmarks/traceback_bench.cpp)
+target_compile_features(traceback_bench PRIVATE cxx_std_23)
+target_link_libraries(traceback_bench PRIVATE actoralign_lib)

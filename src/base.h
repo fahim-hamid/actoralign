@@ -52,4 +52,4 @@ struct SequencePair {
 
 enum class Alphabet { Dna4 };
 
-} // namespace actoralign
+}

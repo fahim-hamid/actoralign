@@ -68,7 +68,6 @@ scan_column(ScanState<Score> &state, const u8 *HWY_RESTRICT query_keys,
   auto endpoints = query_gap;
   for (usize distance = 1; distance < state.lanes; distance *= 2) {
     auto shifted = hn::SlideUpLanes(ops.d, endpoints, distance);
-    // Prefix-scan identity fill, not an input-tail mask.
     shifted = hn::IfThenElse(hn::FirstN(ops.d, distance), ops.neg_inf, shifted);
     const i64 penalty64 = static_cast<i64>(ops.params.extend) *
                           static_cast<i64>(state.segments * distance);
@@ -300,8 +299,8 @@ void scan_kernel(Sequence query, std::span<const Sequence> targets,
   }
 }
 
-} // namespace HWY_NAMESPACE
-} // namespace actoralign
+}
+}
 HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
@@ -326,5 +325,5 @@ template void scan<i16>(Sequence, std::span<const Sequence>,
 template void scan<i32>(Sequence, std::span<const Sequence>,
                         const ScoreScheme &, std::span<AlignmentScore>,
                         AlignmentMode, Arena &);
-} // namespace actoralign
+}
 #endif

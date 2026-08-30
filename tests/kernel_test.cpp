@@ -38,7 +38,7 @@ void check_equal(const char *kernel, AlignmentMode mode, usize query_length,
   std::abort();
 }
 
-} // namespace
+}
 
 int main() {
   if (ScoreScheme::make(2, -1, 1, -1) || ScoreScheme::make(2, -1, -1, 1)) {
@@ -103,8 +103,6 @@ int main() {
     }
   }
 
-  // Exercise striped padding shapes and multi-segment correction paths. These
-  // lengths deliberately cross the native lane counts on both NEON and AVX2.
   for (u32 seed = 0; seed < 96; ++seed) {
     const usize query_length = 1 + (seed * 37U) % 137U;
     const usize target_length = 1 + (seed * 53U) % 89U;
