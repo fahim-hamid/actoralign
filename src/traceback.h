@@ -7,10 +7,13 @@
 
 namespace actoralign {
 
-[[nodiscard]] bool traceback(Sequence query, Sequence target,
+[[nodiscard]] bool traceback(SequenceView query,
+                             SequenceView target,
                              AlignmentScore endpoint,
-                             const ScoreScheme &scoring, AlignmentMode mode,
-                             Arena &arena, Alignment &alignment,
+                             const ScoreScheme &scoring,
+                             AlignmentMode mode,
+                             Arena &arena,
+                             Alignment &alignment,
                              CigarSequence &cigar);
 
-}
+} // namespace actoralign

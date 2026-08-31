@@ -1,6 +1,5 @@
 #pragma once
 
-#include <utility>
 #include <vector>
 
 #include "store.h"
@@ -12,16 +11,22 @@ struct BatchConfig {
 };
 
 struct BatchInfo {
-  usize first_pair;
-  usize last_pair;
+  usize pair_begin;
+  usize pair_end;
+};
+
+struct SequencePairId {
+  SequenceId query;
+  SequenceId target;
 };
 
 struct Batches {
-  std::vector<std::pair<SequenceId, SequenceId>> pairs;
+  std::vector<SequencePairId> pairs;
   std::vector<BatchInfo> batches;
 };
 
-Batches batch(const SequenceStore &queries, const SequenceStore &targets,
-              BatchConfig config);
+[[nodiscard]] Batches batch(const SequenceStore &queries,
+                            const SequenceStore &targets,
+                            BatchConfig config);
 
-}
+} // namespace actoralign

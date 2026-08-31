@@ -12,7 +12,8 @@ namespace actoralign::HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
-template <typename Score> struct LaneOps {
+template <typename Score>
+struct LaneOps {
   using D = hn::ScalableTag<Score>;
   using V = hn::Vec<D>;
   using D8 = hn::Rebind<u8, D>;
@@ -31,11 +32,11 @@ template <typename Score> struct LaneOps {
 
   LaneOps(const ScoreScheme &scoring, AlignmentMode mode)
       : params(kernels::make_params<Score>(scoring, mode)),
-        open(hn::Set(d, params.open)), extend(hn::Set(d, params.extend)),
+        open(hn::Set(d, params.open)),
+        extend(hn::Set(d, params.extend)),
         neg_inf(hn::Set(d, params.neg_inf)),
         linear_gap(params.open == params.extend),
-        table(hn::LoadDup128(hn::ScalableTag<i8>{},
-                             params.substitutions.data())) {}
+        table(hn::LoadDup128(hn::ScalableTag<i8>{}, params.substitutions.data())) {}
 
   [[nodiscard]] HWY_INLINE V add(V lhs, V rhs) const noexcept {
     if constexpr (std::is_same_v<Score, i16>) {
@@ -63,6 +64,6 @@ template <typename Score> struct LaneOps {
   }
 };
 
-}
+} // namespace actoralign::HWY_NAMESPACE
 HWY_AFTER_NAMESPACE();
 #endif

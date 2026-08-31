@@ -19,14 +19,12 @@ public:
   Arena(Arena &&) = delete;
   Arena &operator=(Arena &&) = delete;
 
-  [[nodiscard]] void *
-  allocate_bytes(usize size, usize alignment = alignof(std::max_align_t));
+  [[nodiscard]] void *allocate_bytes(usize size, usize alignment = alignof(std::max_align_t));
 
   template <typename T>
     requires(std::is_trivial_v<T> && std::is_standard_layout_v<T>)
   [[nodiscard]] T *allocate(usize count = 1) {
-    return static_cast<T *>(
-        allocate_bytes(checked_mul(sizeof(T), count), alignof(T)));
+    return static_cast<T *>(allocate_bytes(checked_mul(sizeof(T), count), alignof(T)));
   }
 
   template <typename T>
@@ -35,12 +33,22 @@ public:
     return {allocate<T>(count), count};
   }
 
-  void reset() noexcept { offset_ = 0; }
+  void reset() noexcept {
+    offset_ = 0;
+  }
 
-  [[nodiscard]] usize mark() const noexcept { return offset_; }
-  [[nodiscard]] usize used() const noexcept { return offset_; }
-  [[nodiscard]] usize peak_used() const noexcept { return peak_; }
-  [[nodiscard]] usize committed() const noexcept { return committed_; }
+  [[nodiscard]] usize mark() const noexcept {
+    return offset_;
+  }
+  [[nodiscard]] usize used() const noexcept {
+    return offset_;
+  }
+  [[nodiscard]] usize peak_used() const noexcept {
+    return peak_;
+  }
+  [[nodiscard]] usize committed() const noexcept {
+    return committed_;
+  }
 
   void rewind(usize marker) noexcept;
 
@@ -58,8 +66,11 @@ private:
 class ArenaFrame {
 public:
   explicit ArenaFrame(Arena &arena) noexcept
-      : arena_(arena), marker_(arena.mark()) {}
-  ~ArenaFrame() noexcept { arena_.rewind(marker_); }
+      : arena_(arena),
+        marker_(arena.mark()) {}
+  ~ArenaFrame() noexcept {
+    arena_.rewind(marker_);
+  }
 
   ArenaFrame(const ArenaFrame &) = delete;
   ArenaFrame &operator=(const ArenaFrame &) = delete;
@@ -69,4 +80,4 @@ private:
   usize marker_;
 };
 
-}
+} // namespace actoralign

@@ -6,8 +6,7 @@
 
 namespace actoralign {
 
-std::expected<SequenceStore, std::string>
-SequenceStore::from_fasta(std::string_view path) {
+std::expected<SequenceStore, std::string> SequenceStore::from_fasta(std::string_view path) {
   std::ifstream input(std::string(path), std::ios::binary);
   if (!input) {
     return std::unexpected("unable to open FASTA file: " + std::string(path));
@@ -15,15 +14,14 @@ SequenceStore::from_fasta(std::string_view path) {
 
   input.seekg(0, std::ios::end);
   const std::streamoff file_size = input.tellg();
-  if (file_size < 0 ||
-      static_cast<u64>(file_size) > std::numeric_limits<usize>::max()) {
-    return std::unexpected("unable to determine FASTA file size: " +
-                           std::string(path));
+  if (file_size < 0 || static_cast<u64>(file_size) > std::numeric_limits<usize>::max() ||
+      file_size > std::numeric_limits<std::streamsize>::max()) {
+    return std::unexpected("unable to determine FASTA file size: " + std::string(path));
   }
   input.seekg(0);
 
   std::string file(static_cast<usize>(file_size), '\0');
-  input.read(file.data(), file.size());
+  input.read(file.data(), checked_cast<std::streamsize>(file.size()));
   if (!input && !input.eof()) {
     return std::unexpected("unable to read FASTA file: " + std::string(path));
   }
@@ -39,18 +37,15 @@ SequenceStore::from_fasta(std::string_view path) {
       continue;
     }
     if (file[offset] != '>') {
-      return std::unexpected("expected FASTA header at byte " +
-                             std::to_string(offset));
+      return std::unexpected("expected FASTA header at byte " + std::to_string(offset));
     }
 
     ++offset;
     const usize header_begin = offset;
-    while (offset < file.size() && file[offset] != '\r' &&
-           file[offset] != '\n') {
+    while (offset < file.size() && file[offset] != '\r' && file[offset] != '\n') {
       ++offset;
     }
-    store.headers_.insert(store.headers_.end(), file.begin() + header_begin,
-                          file.begin() + offset);
+    store.headers_.insert(store.headers_.end(), file.data() + header_begin, file.data() + offset);
 
     while (offset < file.size() && file[offset] != '>') {
       const unsigned char c = static_cast<unsigned char>(file[offset++]);
@@ -58,23 +53,22 @@ SequenceStore::from_fasta(std::string_view path) {
         continue;
       }
 
-      Base base;
+      Base base{};
       switch (c | 0x20) {
       case 'a':
-        base.val = 0;
+        base.value = 0;
         break;
       case 'c':
-        base.val = 1;
+        base.value = 1;
         break;
       case 'g':
-        base.val = 2;
+        base.value = 2;
         break;
       case 't':
-        base.val = 3;
+        base.value = 3;
         break;
       default:
-        return std::unexpected("invalid DNA base at byte " +
-                               std::to_string(offset - 1));
+        return std::unexpected("invalid DNA base at byte " + std::to_string(offset - 1));
       }
       store.bases_.push_back(base);
     }
@@ -84,11 +78,11 @@ SequenceStore::from_fasta(std::string_view path) {
         store.sequence_offsets_.size() > std::numeric_limits<u32>::max()) {
       return std::unexpected("FASTA file exceeds SequenceStore capacity");
     }
-    store.sequence_offsets_.push_back(static_cast<u32>(store.bases_.size()));
-    store.header_offsets_.push_back(static_cast<u32>(store.headers_.size()));
+    store.sequence_offsets_.push_back(checked_cast<u32>(store.bases_.size()));
+    store.header_offsets_.push_back(checked_cast<u32>(store.headers_.size()));
   }
 
   return store;
 }
 
-}
+} // namespace actoralign

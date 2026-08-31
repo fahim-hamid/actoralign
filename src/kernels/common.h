@@ -13,11 +13,16 @@ namespace actoralign::kernels {
 inline constexpr u8 kQueryPadKey = 4;
 inline constexpr u8 kTargetPadKey = 8;
 
-[[nodiscard]] constexpr u8 query_key(Base base) noexcept { return base.val; }
+[[nodiscard]] constexpr u8 query_key(Base base) noexcept {
+  return base.value;
+}
 
-[[nodiscard]] constexpr u8 target_key(Base base) noexcept { return base.val; }
+[[nodiscard]] constexpr u8 target_key(Base base) noexcept {
+  return base.value;
+}
 
-template <typename Score> struct Candidate {
+template <typename Score>
+struct Candidate {
   Score score;
   u32 query_end;
   u32 target_end;
@@ -35,7 +40,8 @@ template <typename Score>
   return candidate.target_end < current.target_end;
 }
 
-template <typename Score> struct KernelParams {
+template <typename Score>
+struct KernelParams {
   Score match;
   Score mismatch;
   Score open;
@@ -54,16 +60,14 @@ template <typename Score> struct KernelParams {
     if (position == 0) {
       return Score{0};
     }
-    return static_cast<Score>(static_cast<i64>(open) +
-                              static_cast<i64>(position - 1) * extend);
+    return static_cast<Score>(static_cast<i64>(open) + static_cast<i64>(position - 1) * extend);
   }
 
   [[nodiscard]] Score query_boundary(usize position) const noexcept {
     if (restart()) {
       return origin;
     }
-    if (mode == AlignmentMode::Global ||
-        mode == AlignmentMode::SemiGlobalQueryFixed) {
+    if (mode == AlignmentMode::Global || mode == AlignmentMode::SemiGlobalQueryFixed) {
       return boundary(position);
     }
     return Score{0};
@@ -73,34 +77,29 @@ template <typename Score> struct KernelParams {
     if (restart()) {
       return origin;
     }
-    if (mode == AlignmentMode::Global ||
-        mode == AlignmentMode::SemiGlobalTargetFixed) {
+    if (mode == AlignmentMode::Global || mode == AlignmentMode::SemiGlobalTargetFixed) {
       return boundary(position);
     }
     return Score{0};
   }
 
   [[nodiscard]] i32 decode(Score physical) const noexcept {
-    return static_cast<i32>(static_cast<i64>(physical) -
-                            static_cast<i64>(origin));
+    return static_cast<i32>(static_cast<i64>(physical) - static_cast<i64>(origin));
   }
 };
 
 template <typename Score>
-[[nodiscard]] KernelParams<Score> make_params(const ScoreScheme &scoring,
-                                              AlignmentMode mode) {
+[[nodiscard]] KernelParams<Score> make_params(const ScoreScheme &scoring, AlignmentMode mode) {
   const i16 pad = std::min({static_cast<i16>(scoring.match()),
                             static_cast<i16>(scoring.mismatch()),
                             static_cast<i16>(scoring.gap_open()),
                             static_cast<i16>(scoring.gap_extend())});
   const bool restart = mode == AlignmentMode::Local;
-  const Score origin = restart && std::is_same_v<Score, i16>
-                           ? std::numeric_limits<Score>::lowest()
-                           : Score{0};
-  const Score neg_inf =
-      std::is_same_v<Score, i16>   ? std::numeric_limits<Score>::lowest()
-      : std::is_same_v<Score, i32> ? static_cast<Score>(-(i32{1} << 30))
-                                   : static_cast<Score>(-(i64{1} << 60));
+  const Score origin =
+      restart && std::is_same_v<Score, i16> ? std::numeric_limits<Score>::lowest() : Score{0};
+  const Score neg_inf = std::is_same_v<Score, i16>   ? std::numeric_limits<Score>::lowest()
+                        : std::is_same_v<Score, i32> ? static_cast<Score>(-(i32{1} << 30))
+                                                     : static_cast<Score>(-(i64{1} << 60));
 
   KernelParams<Score> result{
       .match = static_cast<Score>(scoring.match()),
@@ -122,10 +121,11 @@ template <typename Score>
 }
 
 template <typename Score>
-[[nodiscard]] AlignmentScore
-finish(const KernelParams<Score> &params, Candidate<Score> anywhere,
-       Candidate<Score> query_edge, Candidate<Score> target_edge,
-       Candidate<Score> corner) {
+[[nodiscard]] AlignmentScore finish(const KernelParams<Score> &params,
+                                    Candidate<Score> anywhere,
+                                    Candidate<Score> query_edge,
+                                    Candidate<Score> target_edge,
+                                    Candidate<Score> corner) {
   Candidate<Score> selected;
   switch (params.mode) {
   case AlignmentMode::Local:
@@ -144,8 +144,7 @@ finish(const KernelParams<Score> &params, Candidate<Score> anywhere,
     selected = target_edge;
     break;
   }
-  return {selected.query_end, selected.target_end,
-          params.decode(selected.score)};
+  return {selected.query_end, selected.target_end, params.decode(selected.score)};
 }
 
-}
+} // namespace actoralign::kernels

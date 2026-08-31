@@ -1,7 +1,6 @@
 #include "traceback.h"
 
 #include <algorithm>
-#include <cassert>
 #include <limits>
 #include <type_traits>
 
@@ -19,7 +18,11 @@ enum Trace : u8 {
   kDeletionExtends = 1U << 3,
 };
 
-enum class TraceState : u8 { Main, Insertion, Deletion };
+enum class TraceState : u8 {
+  Main,
+  Insertion,
+  Deletion
+};
 
 struct TraceTable {
   const u8 *cells = nullptr;
@@ -29,8 +32,10 @@ struct TraceTable {
   u32 target_span = 0;
 };
 
-[[nodiscard]] bool eligible_endpoint(AlignmentMode mode, usize query,
-                                     usize target, usize query_extent,
+[[nodiscard]] bool eligible_endpoint(AlignmentMode mode,
+                                     usize query,
+                                     usize target,
+                                     usize query_extent,
                                      usize target_extent) noexcept {
   switch (mode) {
   case AlignmentMode::Local:
@@ -44,11 +49,10 @@ struct TraceTable {
   case AlignmentMode::SemiGlobalTargetFixed:
     return target == target_extent;
   }
-  return false;
+  AA_UNREACHABLE("invalid alignment mode");
 }
 
-[[nodiscard]] i64 gap_boundary(const ScoreScheme &scoring,
-                               usize position) noexcept {
+[[nodiscard]] i64 gap_boundary(const ScoreScheme &scoring, usize position) noexcept {
   if (position == 0) {
     return 0;
   }
@@ -56,8 +60,8 @@ struct TraceTable {
          static_cast<i64>(position - 1) * scoring.gap_extend();
 }
 
-}
-}
+} // namespace
+} // namespace actoralign
 
 #endif
 
@@ -65,7 +69,6 @@ struct TraceTable {
 #define HWY_TARGET_INCLUDE "traceback.cpp"
 #include "hwy/foreach_target.h"
 #include "hwy/highway.h"
-
 #include "kernels/common.h"
 #include "kernels/simd-inl.h"
 
@@ -73,7 +76,8 @@ HWY_BEFORE_NAMESPACE();
 namespace actoralign {
 namespace HWY_NAMESPACE {
 
-template <typename Score> struct FillState {
+template <typename Score>
+struct FillState {
   Score *diagonal_minus_two;
   Score *diagonal_minus_one;
   Score *diagonal_current;
@@ -95,40 +99,35 @@ HWY_INLINE isize trace_query_origin(usize diagonal, usize band) noexcept {
 }
 
 template <typename Score, bool Linear>
-HWY_INLINE typename LaneOps<Score>::V
-fill_block(usize query_position, usize target_key_begin, usize direction_begin,
-           FillState<Score> &state, const LaneOps<Score> &ops) noexcept {
+HWY_INLINE typename LaneOps<Score>::V fill_block(usize query_position,
+                                                 usize target_key_begin,
+                                                 usize direction_begin,
+                                                 FillState<Score> &state,
+                                                 const LaneOps<Score> &ops) noexcept {
   const auto query = hn::LoadU(ops.d8, state.query_keys + query_position - 1);
   const auto target = hn::LoadU(ops.d8, state.target_keys + target_key_begin);
-  const auto diagonal =
-      ops.add(hn::LoadU(ops.d, state.diagonal_minus_two + query_position - 1),
-              ops.substitution(query, target));
+  const auto diagonal = ops.add(hn::LoadU(ops.d, state.diagonal_minus_two + query_position - 1),
+                                ops.substitution(query, target));
 
   typename LaneOps<Score>::V insertion;
   typename LaneOps<Score>::V deletion;
   auto insertion_extends = hn::MaskFalse(ops.d);
   auto deletion_extends = hn::MaskFalse(ops.d);
   if constexpr (Linear) {
-    insertion =
-        ops.add(hn::LoadU(ops.d, state.diagonal_minus_one + query_position - 1),
-                ops.open);
-    deletion = ops.add(
-        hn::LoadU(ops.d, state.diagonal_minus_one + query_position), ops.open);
+    insertion = ops.add(hn::LoadU(ops.d, state.diagonal_minus_one + query_position - 1), ops.open);
+    deletion = ops.add(hn::LoadU(ops.d, state.diagonal_minus_one + query_position), ops.open);
   } else {
     const auto insertion_open =
-        ops.add(hn::LoadU(ops.d, state.diagonal_minus_one + query_position - 1),
-                ops.open);
+        ops.add(hn::LoadU(ops.d, state.diagonal_minus_one + query_position - 1), ops.open);
     const auto insertion_extend =
-        ops.add(hn::LoadU(ops.d, state.insertion_previous + query_position - 1),
-                ops.extend);
+        ops.add(hn::LoadU(ops.d, state.insertion_previous + query_position - 1), ops.extend);
     insertion_extends = hn::Gt(insertion_extend, insertion_open);
-    insertion =
-        hn::IfThenElse(insertion_extends, insertion_extend, insertion_open);
+    insertion = hn::IfThenElse(insertion_extends, insertion_extend, insertion_open);
 
-    const auto deletion_open = ops.add(
-        hn::LoadU(ops.d, state.diagonal_minus_one + query_position), ops.open);
-    const auto deletion_extend = ops.add(
-        hn::LoadU(ops.d, state.deletion_previous + query_position), ops.extend);
+    const auto deletion_open =
+        ops.add(hn::LoadU(ops.d, state.diagonal_minus_one + query_position), ops.open);
+    const auto deletion_extend =
+        ops.add(hn::LoadU(ops.d, state.deletion_previous + query_position), ops.extend);
     deletion_extends = hn::Gt(deletion_extend, deletion_open);
     deletion = hn::IfThenElse(deletion_extends, deletion_extend, deletion_open);
     hn::StoreU(insertion, ops.d, state.insertion_current + query_position);
@@ -140,47 +139,44 @@ fill_block(usize query_position, usize target_key_begin, usize direction_begin,
   const auto insertion_wins = hn::Gt(insertion, score);
   score = hn::IfThenElse(insertion_wins, insertion, score);
   direction =
-      hn::IfThenElse(insertion_wins,
-                     hn::Set(ops.d, static_cast<Score>(kInsertion)), direction);
+      hn::IfThenElse(insertion_wins, hn::Set(ops.d, static_cast<Score>(kInsertion)), direction);
   const auto deletion_wins = hn::Gt(deletion, score);
   score = hn::IfThenElse(deletion_wins, deletion, score);
-  direction = hn::IfThenElse(
-      deletion_wins, hn::Set(ops.d, static_cast<Score>(kDeletion)), direction);
+  direction =
+      hn::IfThenElse(deletion_wins, hn::Set(ops.d, static_cast<Score>(kDeletion)), direction);
 
   if constexpr (!Linear) {
+    direction = hn::Or(direction,
+                       hn::IfThenElseZero(insertion_extends,
+                                          hn::Set(ops.d, static_cast<Score>(kInsertionExtends))));
     direction = hn::Or(
-        direction, hn::IfThenElseZero(
-                       insertion_extends,
-                       hn::Set(ops.d, static_cast<Score>(kInsertionExtends))));
-    direction = hn::Or(
-        direction, hn::IfThenElseZero(
-                       deletion_extends,
-                       hn::Set(ops.d, static_cast<Score>(kDeletionExtends))));
+        direction,
+        hn::IfThenElseZero(deletion_extends, hn::Set(ops.d, static_cast<Score>(kDeletionExtends))));
   }
   hn::StoreU(score, ops.d, state.diagonal_current + query_position);
-  hn::StoreU(hn::DemoteTo(ops.d8, direction), ops.d8,
-             state.directions + direction_begin);
+  hn::StoreU(hn::DemoteTo(ops.d8, direction), ops.d8, state.directions + direction_begin);
   return score;
 }
 
 template <typename Score, bool Linear, bool FindEndpoint>
-HWY_INLINE usize fill_diagonal(usize query_begin, usize query_end,
-                               usize diagonal, usize target_extent,
-                               Score endpoint_score, FillState<Score> &state,
+HWY_INLINE usize fill_diagonal(usize query_begin,
+                               usize query_end,
+                               usize diagonal,
+                               usize target_extent,
+                               Score endpoint_score,
+                               FillState<Score> &state,
                                const LaneOps<Score> &ops) noexcept {
   const usize lanes = hn::Lanes(ops.d);
   const isize origin = trace_query_origin(diagonal, state.pitch - 1);
   usize direction =
-      diagonal * state.pitch +
-      static_cast<usize>(static_cast<isize>(query_begin) - origin);
+      diagonal * state.pitch + static_cast<usize>(static_cast<isize>(query_begin) - origin);
   for (usize query_position = query_begin; query_position <= query_end;
        query_position += lanes, direction += lanes) {
     const usize target_key_begin = target_extent - (diagonal - query_position);
-    const auto score = fill_block<Score, Linear>(
-        query_position, target_key_begin, direction, state, ops);
+    const auto score =
+        fill_block<Score, Linear>(query_position, target_key_begin, direction, state, ops);
     if constexpr (FindEndpoint) {
-      const isize lane = hn::FindFirstTrue(
-          ops.d, hn::Eq(score, hn::Set(ops.d, endpoint_score)));
+      const isize lane = hn::FindFirstTrue(ops.d, hn::Eq(score, hn::Set(ops.d, endpoint_score)));
       if (lane >= 0 && query_position + static_cast<usize>(lane) <= query_end) {
         return query_position + static_cast<usize>(lane);
       }
@@ -190,12 +186,22 @@ HWY_INLINE usize fill_diagonal(usize query_begin, usize query_end,
 }
 
 template <typename Score>
-HWY_NOINLINE bool
-fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
-                 const ScoreScheme &scoring, AlignmentMode mode, Arena &arena,
-                 TraceTable &trace, usize requested_band) {
-  assert(endpoint.query_end <= query.size());
-  assert(endpoint.target_end <= target.size());
+HWY_NOINLINE bool fill_trace_table(SequenceView query,
+                                   SequenceView target,
+                                   AlignmentScore endpoint,
+                                   const ScoreScheme &scoring,
+                                   AlignmentMode mode,
+                                   Arena &arena,
+                                   TraceTable &trace,
+                                   usize requested_band) {
+  AA_ASSERT(endpoint.query_end <= query.size(),
+            "query endpoint {} exceeds query length {}",
+            endpoint.query_end,
+            query.size());
+  AA_ASSERT(endpoint.target_end <= target.size(),
+            "target endpoint {} exceeds target length {}",
+            endpoint.target_end,
+            target.size());
   const usize query_extent = endpoint.query_end;
   const usize target_extent = endpoint.target_end;
   const usize diagonal_count = query_extent + target_extent + 1;
@@ -203,7 +209,7 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
   const usize lanes = hn::Lanes(ops.d);
   const usize score_values = query_extent + lanes + 1;
 
-  const auto padded = [lanes](usize count) {
+  const auto padded = [](usize count) {
     return ((count + lanes - 1) / lanes) * lanes;
   };
   const usize pitch = padded(requested_band + 1);
@@ -211,8 +217,7 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
   const usize direction_count = diagonal_count * pitch;
 
   const usize score_buffer_count = ops.linear_gap ? 3 : 7;
-  auto score_storage =
-      arena.allocate_span<Score>(score_buffer_count * score_values);
+  auto score_storage = arena.allocate_span<Score>(score_buffer_count * score_values);
   Score *next_score_buffer = score_storage.data();
   const auto take_score_buffer = [&] {
     Score *buffer = next_score_buffer;
@@ -221,8 +226,8 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
   };
   const usize query_key_count = query_extent + lanes;
   const usize target_key_count = target_extent + lanes;
-  auto byte_storage = arena.allocate_span<u8>(
-      query_key_count + target_key_count + direction_count + lanes);
+  auto byte_storage =
+      arena.allocate_span<u8>(query_key_count + target_key_count + direction_count + lanes);
   FillState<Score> state{
       .diagonal_minus_two = take_score_buffer(),
       .diagonal_minus_one = take_score_buffer(),
@@ -242,8 +247,7 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
   std::fill_n(state.query_keys, query_key_count, kernels::kQueryPadKey);
   std::fill_n(state.target_keys, target_key_count, kernels::kTargetPadKey);
   for (usize index = 0; index < query_extent; ++index) {
-    state.query_keys[index] =
-        kernels::query_key(query[endpoint.query_end - 1 - index]);
+    state.query_keys[index] = kernels::query_key(query[endpoint.query_end - 1 - index]);
   }
   for (usize index = 0; index < target_extent; ++index) {
     state.target_keys[index] = kernels::target_key(target[index]);
@@ -274,17 +278,14 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
     if (diagonal > band) {
       return false;
     }
-    const usize query_begin =
-        diagonal > target_extent ? diagonal - target_extent : 0;
+    const usize query_begin = diagonal > target_extent ? diagonal - target_extent : 0;
     const usize query_end = std::min(query_extent, diagonal);
-    for (usize query_position = query_begin; query_position <= query_end;
-         ++query_position) {
+    for (usize query_position = query_begin; query_position <= query_end; ++query_position) {
       const usize target_position = diagonal - query_position;
       if (query_position != 0 && target_position != 0) {
         continue;
       }
-      if (eligible_endpoint(mode, query_position, target_position, query_extent,
-                            target_extent) &&
+      if (eligible_endpoint(mode, query_position, target_position, query_extent, target_extent) &&
           gap_boundary(scoring, diagonal) == endpoint.score) {
         found_query = query_position;
         found_target = target_position;
@@ -298,14 +299,13 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
     consider_boundary_diagonal(1);
   }
 
-  for (usize diagonal = 2; found_query == std::numeric_limits<usize>::max() &&
-                           diagonal < diagonal_count;
+  for (usize diagonal = 2;
+       found_query == std::numeric_limits<usize>::max() && diagonal < diagonal_count;
        ++diagonal) {
     const usize active_begin =
         std::max(diagonal > target_extent ? diagonal - target_extent : usize{0},
                  diagonal > band ? (diagonal - band + 1) / 2 : usize{0});
-    const usize active_end =
-        std::min({query_extent, diagonal, (diagonal + band) / 2});
+    const usize active_end = std::min({query_extent, diagonal, (diagonal + band) / 2});
     if (diagonal <= target_extent && diagonal <= band) {
       state.diagonal_current[0] = ops.params.boundary(diagonal);
       if (!ops.linear_gap) {
@@ -313,8 +313,7 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
         state.deletion_current[0] = ops.params.neg_inf;
       }
     }
-    usize query_begin = std::max<usize>(
-        1, diagonal > target_extent ? diagonal - target_extent : 1);
+    usize query_begin = std::max<usize>(1, diagonal > target_extent ? diagonal - target_extent : 1);
     usize query_end = std::min(query_extent, diagonal - 1);
     const usize band_begin = diagonal > band ? (diagonal - band + 1) / 2 : 0;
     const usize band_end = (diagonal + band) / 2;
@@ -325,20 +324,16 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
       if (mode == AlignmentMode::Local) {
         local_endpoint =
             ops.linear_gap
-                ? fill_diagonal<Score, true, true>(query_begin, query_end,
-                                                   diagonal, target_extent,
-                                                   endpoint_score, state, ops)
-                : fill_diagonal<Score, false, true>(query_begin, query_end,
-                                                    diagonal, target_extent,
-                                                    endpoint_score, state, ops);
+                ? fill_diagonal<Score, true, true>(
+                      query_begin, query_end, diagonal, target_extent, endpoint_score, state, ops)
+                : fill_diagonal<Score, false, true>(
+                      query_begin, query_end, diagonal, target_extent, endpoint_score, state, ops);
       } else if (ops.linear_gap) {
-        fill_diagonal<Score, true, false>(query_begin, query_end, diagonal,
-                                          target_extent, endpoint_score, state,
-                                          ops);
+        fill_diagonal<Score, true, false>(
+            query_begin, query_end, diagonal, target_extent, endpoint_score, state, ops);
       } else {
-        fill_diagonal<Score, false, false>(query_begin, query_end, diagonal,
-                                           target_extent, endpoint_score, state,
-                                           ops);
+        fill_diagonal<Score, false, false>(
+            query_begin, query_end, diagonal, target_extent, endpoint_score, state, ops);
       }
       if (local_endpoint != std::numeric_limits<usize>::max()) {
         found_query = local_endpoint;
@@ -369,20 +364,17 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
 
     usize first_edge = std::numeric_limits<usize>::max();
     usize second_edge = std::numeric_limits<usize>::max();
-    if (mode == AlignmentMode::Global &&
-        diagonal == query_extent + target_extent) {
+    if (mode == AlignmentMode::Global && diagonal == query_extent + target_extent) {
       first_edge = query_extent;
     } else {
       if ((mode == AlignmentMode::SemiGlobalQueryFixed ||
            mode == AlignmentMode::SemiGlobalOverlap) &&
-          diagonal >= query_extent &&
-          diagonal - query_extent <= target_extent) {
+          diagonal >= query_extent && diagonal - query_extent <= target_extent) {
         first_edge = query_extent;
       }
       if ((mode == AlignmentMode::SemiGlobalTargetFixed ||
            mode == AlignmentMode::SemiGlobalOverlap) &&
-          diagonal >= target_extent &&
-          diagonal - target_extent <= query_extent) {
+          diagonal >= target_extent && diagonal - target_extent <= query_extent) {
         const usize target_edge = diagonal - target_extent;
         if (target_edge < first_edge) {
           second_edge = first_edge;
@@ -425,25 +417,28 @@ fill_trace_table(Sequence query, Sequence target, AlignmentScore endpoint,
   trace = TraceTable{
       .cells = state.directions,
       .pitch = pitch,
-      .cursor = found_diagonal * pitch +
-                static_cast<usize>(static_cast<isize>(found_query) - origin),
+      .cursor =
+          found_diagonal * pitch + static_cast<usize>(static_cast<isize>(found_query) - origin),
       .query_span = static_cast<u32>(found_query),
       .target_span = static_cast<u32>(found_target),
   };
   return true;
 }
 
-}
-}
+} // namespace HWY_NAMESPACE
+} // namespace actoralign
 HWY_AFTER_NAMESPACE();
 
 #if HWY_ONCE
 namespace actoralign {
 namespace {
 
-[[nodiscard]] bool build_cigar(Sequence query, Sequence target,
-                               AlignmentScore endpoint, const TraceTable &table,
-                               Alignment &alignment, CigarSequence &cigar) {
+[[nodiscard]] bool build_cigar(SequenceView query,
+                               SequenceView target,
+                               AlignmentScore endpoint,
+                               const TraceTable &table,
+                               Alignment &alignment,
+                               CigarSequence &cigar) {
   usize query_position = table.query_span;
   usize target_position = table.target_span;
   usize diagonal = query_position + target_position;
@@ -466,9 +461,10 @@ namespace {
       case kDiagonal: {
         const Base query_base = query[endpoint.query_end - query_position];
         const Base target_base = target[endpoint.target_end - target_position];
-        cigar.push(CigarOp{1, query_base.val == target_base.val
-                                  ? CigarKind::Match
-                                  : CigarKind::Mismatch});
+        push_cigar_op(cigar,
+                      CigarOp{1,
+                              query_base.value == target_base.value ? CigarKind::Match
+                                                                    : CigarKind::Mismatch});
         --query_position;
         --target_position;
         diagonal -= 2;
@@ -490,22 +486,20 @@ namespace {
       if (query_position == 0) {
         return false;
       }
-      cigar.push(CigarOp{1, CigarKind::Insertion});
+      push_cigar_op(cigar, CigarOp{1, CigarKind::Insertion});
       --query_position;
       cursor -= table.pitch + (diagonal & 1U);
       --diagonal;
-      state = (trace & kInsertionExtends) != 0 ? TraceState::Insertion
-                                               : TraceState::Main;
+      state = (trace & kInsertionExtends) != 0 ? TraceState::Insertion : TraceState::Main;
     } else {
       if (target_position == 0) {
         return false;
       }
-      cigar.push(CigarOp{1, CigarKind::Deletion});
+      push_cigar_op(cigar, CigarOp{1, CigarKind::Deletion});
       --target_position;
       cursor -= table.pitch - static_cast<usize>((diagonal & 1U) == 0);
       --diagonal;
-      state = (trace & kDeletionExtends) != 0 ? TraceState::Deletion
-                                              : TraceState::Main;
+      state = (trace & kDeletionExtends) != 0 ? TraceState::Deletion : TraceState::Main;
     }
   }
 
@@ -522,29 +516,29 @@ namespace {
 }
 
 template <typename Score>
-[[nodiscard]] bool
-traceback_width(Sequence query, Sequence target, AlignmentScore endpoint,
-                const ScoreScheme &scoring, AlignmentMode mode, Arena &arena,
-                Alignment &alignment, CigarSequence &cigar) {
+[[nodiscard]] bool traceback_width(SequenceView query,
+                                   SequenceView target,
+                                   AlignmentScore endpoint,
+                                   const ScoreScheme &scoring,
+                                   AlignmentMode mode,
+                                   Arena &arena,
+                                   Alignment &alignment,
+                                   CigarSequence &cigar) {
   static_assert(std::is_same_v<Score, i16> || std::is_same_v<Score, i32>);
   if constexpr (std::is_same_v<Score, i16>) {
     const i64 maximum = static_cast<i64>(std::max<i32>(0, scoring.match())) *
                         std::min(endpoint.query_end, endpoint.target_end);
-    const i64 minimum_per_step = std::min<i32>(
-        {0, scoring.mismatch(), scoring.gap_open(), scoring.gap_extend()});
+    const i64 minimum_per_step =
+        std::min<i32>({0, scoring.mismatch(), scoring.gap_open(), scoring.gap_extend()});
     const i64 minimum =
-        minimum_per_step *
-        (static_cast<i64>(endpoint.query_end) + endpoint.target_end);
-    if (maximum > std::numeric_limits<i16>::max() ||
-        minimum < std::numeric_limits<i16>::lowest()) {
-      return traceback_width<i32>(query, target, endpoint, scoring, mode, arena,
-                                  alignment, cigar);
+        minimum_per_step * (static_cast<i64>(endpoint.query_end) + endpoint.target_end);
+    if (maximum > std::numeric_limits<i16>::max() || minimum < std::numeric_limits<i16>::lowest()) {
+      return traceback_width<i32>(query, target, endpoint, scoring, mode, arena, alignment, cigar);
     }
   }
 
   HWY_EXPORT_T(FillTraceTable, fill_trace_table<Score>);
-  const usize maximum_band =
-      std::max<usize>(endpoint.query_end, endpoint.target_end);
+  const usize maximum_band = std::max<usize>(endpoint.query_end, endpoint.target_end);
   usize required_band = 0;
   if (mode == AlignmentMode::Global) {
     const usize difference = endpoint.query_end > endpoint.target_end
@@ -553,34 +547,35 @@ traceback_width(Sequence query, Sequence target, AlignmentScore endpoint,
     required_band = difference;
   }
   constexpr usize initial_band = 15;
-  usize requested_band =
-      std::min(std::max({usize{1}, initial_band, required_band}), maximum_band);
+  usize requested_band = std::min(std::max({usize{1}, initial_band, required_band}), maximum_band);
 
   for (;;) {
     const ArenaFrame attempt_frame(arena);
     TraceTable trace{};
-    if (HWY_DYNAMIC_DISPATCH_T(FillTraceTable)(query, target, endpoint, scoring,
-                                               mode, arena, trace,
-                                               requested_band)) {
+    if (HWY_DYNAMIC_DISPATCH_T(FillTraceTable)(
+            query, target, endpoint, scoring, mode, arena, trace, requested_band)) {
       return build_cigar(query, target, endpoint, trace, alignment, cigar);
     }
     const usize band = trace.pitch - 1;
     if (band >= maximum_band) {
       return false;
     }
-    requested_band =
-        band >= (maximum_band - 1) / 2 ? maximum_band : band * 2 + 1;
+    requested_band = band >= (maximum_band - 1) / 2 ? maximum_band : band * 2 + 1;
   }
 }
 
+} // namespace
+
+bool traceback(SequenceView query,
+               SequenceView target,
+               AlignmentScore endpoint,
+               const ScoreScheme &scoring,
+               AlignmentMode mode,
+               Arena &arena,
+               Alignment &alignment,
+               CigarSequence &cigar) {
+  return traceback_width<i16>(query, target, endpoint, scoring, mode, arena, alignment, cigar);
 }
 
-bool traceback(Sequence query, Sequence target, AlignmentScore endpoint,
-               const ScoreScheme &scoring, AlignmentMode mode, Arena &arena,
-               Alignment &alignment, CigarSequence &cigar) {
-  return traceback_width<i16>(query, target, endpoint, scoring, mode, arena,
-                              alignment, cigar);
-}
-
-}
+} // namespace actoralign
 #endif

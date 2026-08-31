@@ -3,9 +3,6 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
-#include <cstdio>
-#include <cstdlib>
-#include <print>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -23,9 +20,10 @@ constexpr usize default_reservation() {
   }
   return usize{512} << 20;
 }
-}
+} // namespace
 
-Arena::Arena() : Arena(default_reservation()) {}
+Arena::Arena()
+    : Arena(default_reservation()) {}
 
 Arena::Arena(usize reserve_size) {
 #ifdef _WIN32
@@ -35,30 +33,22 @@ Arena::Arena(usize reserve_size) {
 #else
   const long page_size = sysconf(_SC_PAGESIZE);
   if (page_size <= 0) {
-    std::print(stderr, "Arena: failed to get page size (errno {})\n", errno);
-    std::abort();
+    AA_PANIC("Arena: failed to get page size (errno {})", errno);
   }
   page_size_ = static_cast<usize>(page_size);
 #endif
 
-  reserved_ = checked_mul(
-      checked_add(reserve_size, page_size_ - 1) / page_size_, page_size_);
+  reserved_ = align_up(reserve_size, page_size_);
 
 #ifdef _WIN32
-  base_ = static_cast<std::byte *>(
-      VirtualAlloc(nullptr, reserved_, MEM_RESERVE, PAGE_NOACCESS));
+  base_ = static_cast<std::byte *>(VirtualAlloc(nullptr, reserved_, MEM_RESERVE, PAGE_NOACCESS));
   if (base_ == nullptr) {
-    std::print(stderr, "Arena: failed to reserve {} bytes (error {})\n",
-               reserved_, GetLastError());
-    std::abort();
+    AA_PANIC("Arena: failed to reserve {} bytes (error {})", reserved_, GetLastError());
   }
 #else
-  void *mapping =
-      mmap(nullptr, reserved_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  void *mapping = mmap(nullptr, reserved_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (mapping == MAP_FAILED) {
-    std::print(stderr, "Arena: failed to reserve {} bytes (errno {})\n",
-               reserved_, errno);
-    std::abort();
+    AA_PANIC("Arena: failed to reserve {} bytes (errno {})", reserved_, errno);
   }
   base_ = static_cast<std::byte *>(mapping);
 #endif
@@ -81,11 +71,7 @@ void *Arena::allocate_bytes(usize size, usize alignment) {
     return nullptr;
   }
 
-  if (!std::has_single_bit(alignment)) {
-    std::print(stderr, "Arena: alignment {} is not a power of two\n",
-               alignment);
-    std::abort();
-  }
+  AA_CHECK(std::has_single_bit(alignment), "Arena: alignment {} is not a power of two", alignment);
 
   const auto address = reinterpret_cast<std::uintptr_t>(base_ + offset_);
   const usize misalignment = address & (alignment - 1);
@@ -93,13 +79,11 @@ void *Arena::allocate_bytes(usize size, usize alignment) {
   const usize aligned_offset = checked_add(offset_, padding);
   const usize end = checked_add(aligned_offset, size);
 
-  if (end > reserved_) {
-    std::print(stderr,
-               "Arena: exhausted reservation "
-               "(requested {}, used {}, reserved {})\n",
-               size, offset_, reserved_);
-    std::abort();
-  }
+  AA_CHECK(end <= reserved_,
+           "Arena: exhausted reservation (requested {}, used {}, reserved {})",
+           size,
+           offset_,
+           reserved_);
 
   if (end > committed_) {
     commit_to(end);
@@ -112,36 +96,26 @@ void *Arena::allocate_bytes(usize size, usize alignment) {
 }
 
 void Arena::rewind(usize marker) noexcept {
-  if (marker > offset_) {
-    std::print(stderr, "Arena: invalid rewind marker {} (current {})\n", marker,
-               offset_);
-    std::abort();
-  }
+  AA_CHECK(marker <= offset_, "Arena: invalid rewind marker {} (current {})", marker, offset_);
   offset_ = marker;
 }
 
 void Arena::commit_to(usize required_size) {
-  const usize new_committed = checked_mul(
-      checked_add(required_size, page_size_ - 1) / page_size_, page_size_);
+  const usize new_committed = align_up(required_size, page_size_);
   const usize commit_size = new_committed - committed_;
   void *commit_start = base_ + committed_;
 
 #ifdef _WIN32
-  if (VirtualAlloc(commit_start, commit_size, MEM_COMMIT, PAGE_READWRITE) ==
-      nullptr) {
-    std::print(stderr, "Arena: failed to commit {} bytes (error {})\n",
-               commit_size, GetLastError());
-    std::abort();
+  if (VirtualAlloc(commit_start, commit_size, MEM_COMMIT, PAGE_READWRITE) == nullptr) {
+    AA_PANIC("Arena: failed to commit {} bytes (error {})", commit_size, GetLastError());
   }
 #else
   if (mprotect(commit_start, commit_size, PROT_READ | PROT_WRITE) != 0) {
-    std::print(stderr, "Arena: failed to commit {} bytes (errno {})\n",
-               commit_size, errno);
-    std::abort();
+    AA_PANIC("Arena: failed to commit {} bytes (errno {})", commit_size, errno);
   }
 #endif
 
   committed_ = new_committed;
-}
+} // namespace actoralign
 
-}
+} // namespace actoralign

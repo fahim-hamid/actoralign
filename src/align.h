@@ -41,7 +41,9 @@ struct AlignResult {
   std::vector<CigarOp> cigar_ops;
 };
 
-AlignResult align(std::span<const SequencePair> pairs,
-                  const ScoreScheme &scoring, AlignmentMode mode, Arena &arena);
+[[nodiscard]] AlignResult align(std::span<const SequencePair> pairs,
+                                const ScoreScheme &scoring,
+                                AlignmentMode mode,
+                                Arena &arena);
 
-}
+} // namespace actoralign

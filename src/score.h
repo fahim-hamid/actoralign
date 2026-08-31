@@ -6,22 +6,36 @@
 
 namespace actoralign {
 
-enum class ScoreError { PositiveGapOpen, PositiveGapExtend };
+enum class ScoreError {
+  PositiveGapOpen,
+  PositiveGapExtend,
+};
 
 class ScoreScheme {
 public:
-  [[nodiscard]] static std::expected<ScoreScheme, ScoreError>
-  make(i8 match, i8 mismatch, i8 gap_open, i8 gap_extend);
+  [[nodiscard]] static std::expected<ScoreScheme, ScoreError> make(i8 match,
+                                                                   i8 mismatch,
+                                                                   i8 gap_open,
+                                                                   i8 gap_extend);
 
   [[nodiscard]] i8 score(Base a, Base b) const noexcept;
 
-  [[nodiscard]] i8 match() const noexcept { return match_; }
-  [[nodiscard]] i8 mismatch() const noexcept { return mismatch_; }
-  [[nodiscard]] i8 gap_open() const noexcept { return gap_open_; }
-  [[nodiscard]] i8 gap_extend() const noexcept { return gap_extend_; }
+  [[nodiscard]] i8 match() const noexcept {
+    return match_;
+  }
+  [[nodiscard]] i8 mismatch() const noexcept {
+    return mismatch_;
+  }
+  [[nodiscard]] i8 gap_open() const noexcept {
+    return gap_open_;
+  }
+  [[nodiscard]] i8 gap_extend() const noexcept {
+    return gap_extend_;
+  }
 
-  [[nodiscard]] static std::expected<ScoreScheme, ScoreError>
-  simple_linear(i8 match, i8 mismatch, i8 gap);
+  [[nodiscard]] static std::expected<ScoreScheme, ScoreError> simple_linear(i8 match,
+                                                                            i8 mismatch,
+                                                                            i8 gap);
 
 private:
   ScoreScheme(i8 match, i8 mismatch, i8 gap_open, i8 gap_extend) noexcept;
@@ -32,4 +46,4 @@ private:
   i8 gap_extend_;
 };
 
-}
+} // namespace actoralign

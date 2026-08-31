@@ -11,7 +11,7 @@
 namespace actoralign {
 
 struct SequenceId {
-  u32 id;
+  u32 value;
 };
 
 class SequenceStore {
@@ -20,20 +20,19 @@ public:
     return sequence_offsets_.size() - 1;
   }
 
-  [[nodiscard]] std::span<const Base>
-  sequence(SequenceId handle) const noexcept {
-    const usize id = handle.id;
+  [[nodiscard]] SequenceView sequence(SequenceId sequence_id) const noexcept {
+    const usize id = sequence_id.value;
     if (id + 1 >= sequence_offsets_.size()) {
       return {};
     }
 
     const usize begin = sequence_offsets_[id];
     const usize end = sequence_offsets_[id + 1];
-    return std::span<const Base>(bases_).subspan(begin, end - begin);
+    return SequenceView(bases_).subspan(begin, end - begin);
   }
 
-  [[nodiscard]] std::span<const char> header(SequenceId handle) const noexcept {
-    const usize id = handle.id;
+  [[nodiscard]] std::span<const char> header(SequenceId sequence_id) const noexcept {
+    const usize id = sequence_id.value;
     if (id + 1 >= header_offsets_.size()) {
       return {};
     }
@@ -50,8 +49,7 @@ public:
     return store;
   }
 
-  [[nodiscard]] static std::expected<SequenceStore, std::string>
-  from_fasta(std::string_view path);
+  [[nodiscard]] static std::expected<SequenceStore, std::string> from_fasta(std::string_view path);
 
 private:
   SequenceStore() = default;
@@ -62,4 +60,4 @@ private:
   std::vector<u32> header_offsets_;
 };
 
-}
+} // namespace actoralign
