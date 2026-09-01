@@ -27,14 +27,15 @@ struct AntiState {
   std::span<u8> reversed_target;
 };
 
-template <typename Score, bool Local, bool Linear>
+template <typename Score, bool Local, bool Linear, bool Padded>
 HWY_INLINE typename LaneOps<Score>::V sweep_block(usize query_position,
                                                   usize reversed_begin,
                                                   AntiState<Score> &state,
                                                   const LaneOps<Score> &ops) noexcept {
   const auto query = hn::LoadU(ops.d8, state.query_keys.data() + query_position - 1);
   const auto target = hn::LoadU(ops.d8, state.reversed_target.data() + reversed_begin);
-  const auto substitution = ops.substitution(query, target);
+  const auto substitution =
+      Padded ? ops.padded_substitution(query, target) : ops.substitution(query, target);
   const auto diagonal =
       ops.add(hn::LoadU(ops.d, state.diagonal_minus_two.data() + query_position - 1), substitution);
   typename LaneOps<Score>::V target_gap;
@@ -66,10 +67,19 @@ HWY_INLINE typename LaneOps<Score>::V sweep_diagonal(usize query_begin,
                                                      const LaneOps<Score> &ops) noexcept {
   auto diagonal_best = ops.neg_inf;
   const usize lanes = hn::Lanes(ops.d);
-  for (usize query_position = query_begin; query_position <= query_end; query_position += lanes) {
+  usize query_position = query_begin;
+  for (; query_position + lanes - 1 <= query_end; query_position += lanes) {
     const usize reversed_begin = target_size - (diagonal_index - query_position);
     const auto score =
-        sweep_block<Score, Local, Linear>(query_position, reversed_begin, state, ops);
+        sweep_block<Score, Local, Linear, false>(query_position, reversed_begin, state, ops);
+    if constexpr (Local) {
+      diagonal_best = hn::Max(diagonal_best, score);
+    }
+  }
+  if (query_position <= query_end) {
+    const usize reversed_begin = target_size - (diagonal_index - query_position);
+    const auto score =
+        sweep_block<Score, Local, Linear, true>(query_position, reversed_begin, state, ops);
     if constexpr (Local) {
       diagonal_best = hn::Max(diagonal_best, score);
     }

@@ -48,9 +48,10 @@ HWY_NOINLINE void interseq_block(SequenceView query,
   using UnsignedScore = std::make_unsigned_t<Score>;
   const hn::Rebind<UnsignedScore, typename LaneOps<Score>::D> du;
   const usize lanes = hn::Lanes(ops.d);
+  const auto profiles = kernels::make_profiles(ops.params);
 
   for (usize query_position = 1; query_position <= query.size(); ++query_position) {
-    const auto query_vector = hn::Set(ops.d8, kernels::query_key(query[query_position - 1]));
+    const auto substitution_profile = ops.profile(profiles.data(), query[query_position - 1]);
     typename LaneOps<Score>::V northwest[chains];
     typename LaneOps<Score>::V west[chains];
     typename LaneOps<Score>::V horizontal[chains];
@@ -81,8 +82,8 @@ HWY_NOINLINE void interseq_block(SequenceView query,
         const usize offset = chain * lanes;
         const auto north = hn::LoadU(ops.d, cell + offset);
         const auto target_vector = hn::LoadU(ops.d8, target + offset);
-        const auto diagonal =
-            ops.add(northwest[chain], ops.substitution(query_vector, target_vector));
+        const auto diagonal = ops.add(
+            northwest[chain], ops.profile_substitution(target_vector, substitution_profile));
         typename LaneOps<Score>::V deletion;
         if (ops.linear_gap) {
           deletion = ops.add(north, ops.open);
@@ -157,7 +158,7 @@ void interseq_kernel(SequenceView query,
   }
   auto packed = arena.allocate_span<u8>(extent * physical_count);
   auto lengths = arena.allocate_span<u32>(physical_count);
-  std::fill(packed.begin(), packed.end(), kernels::kTargetPadKey);
+  std::fill(packed.begin(), packed.end(), kernels::kProfilePadKey);
   std::fill(lengths.begin(), lengths.end(), u32{0});
   for (usize lane = 0; lane < targets.size(); ++lane) {
     lengths[lane] = static_cast<u32>(targets[lane].size());

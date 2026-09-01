@@ -463,8 +463,8 @@ namespace {
         const Base target_base = target[endpoint.target_end - target_position];
         push_cigar_op(cigar,
                       CigarOp{1,
-                              query_base.value == target_base.value ? CigarKind::Match
-                                                                    : CigarKind::Mismatch});
+                              bases_identical(query_base, target_base) ? CigarKind::Match
+                                                                       : CigarKind::Mismatch});
         --query_position;
         --target_position;
         diagonal -= 2;

@@ -50,3 +50,12 @@ target_include_directories(actoralign_lib PUBLIC src/)
 
 add_executable(actoralign src/main.cpp)
 target_link_libraries(actoralign PRIVATE actoralign_lib CLI11::CLI11)
+
+enable_testing()
+
+add_executable(iupac_test tests/iupac_test.cpp)
+target_link_libraries(iupac_test PRIVATE actoralign_lib)
+add_test(NAME iupac_test COMMAND iupac_test)
+
+add_executable(kernel_bench benchmarks/kernel_bench.cpp)
+target_link_libraries(kernel_bench PRIVATE actoralign_lib)

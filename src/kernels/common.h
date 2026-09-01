@@ -10,8 +10,9 @@
 
 namespace actoralign::kernels {
 
-inline constexpr u8 kQueryPadKey = 4;
-inline constexpr u8 kTargetPadKey = 8;
+inline constexpr u8 kQueryPadKey = kBasePadding;
+inline constexpr u8 kTargetPadKey = kBasePadding;
+inline constexpr u8 kProfilePadKey = 15;
 
 [[nodiscard]] constexpr u8 query_key(Base base) noexcept {
   return base.value;
@@ -112,12 +113,24 @@ template <typename Score>
       .mode = mode,
       .substitutions = {},
   };
-  result.substitutions.fill(static_cast<i8>(pad));
-  result.substitutions[0] = scoring.match();
-  for (usize mismatch = 1; mismatch < 4; ++mismatch) {
-    result.substitutions[mismatch] = scoring.mismatch();
-  }
+  result.substitutions.fill(scoring.match());
+  result.substitutions[0] = scoring.mismatch();
   return result;
+}
+
+template <typename Score>
+[[nodiscard]] std::array<i8, 16 * 16> make_profiles(const KernelParams<Score> &params) noexcept {
+  std::array<i8, 16 * 16> profiles{};
+  for (usize lhs = 0; lhs < 15; ++lhs) {
+    for (usize rhs = 0; rhs < 15; ++rhs) {
+      profiles[lhs * 16 + rhs] =
+          bases_compatible(Base{static_cast<u8>(lhs)}, Base{static_cast<u8>(rhs)})
+              ? static_cast<i8>(params.match)
+              : static_cast<i8>(params.mismatch);
+    }
+    profiles[lhs * 16 + kProfilePadKey] = static_cast<i8>(params.pad_score);
+  }
+  return profiles;
 }
 
 template <typename Score>

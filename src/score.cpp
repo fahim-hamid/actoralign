@@ -3,7 +3,7 @@
 namespace actoralign {
 
 i8 ScoreScheme::score(Base a, Base b) const noexcept {
-  return a.value == b.value ? match_ : mismatch_;
+  return bases_compatible(a, b) ? match_ : mismatch_;
 }
 
 ScoreScheme::ScoreScheme(i8 match_score, i8 mismatch_score, i8 open_score, i8 extend_score) noexcept

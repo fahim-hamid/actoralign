@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <type_traits>
 
@@ -150,18 +151,36 @@ void striped_kernel(SequenceView query,
   const usize bottom_index = query.size() - 1;
   const usize bottom_offset = (bottom_index % segments) * lanes + bottom_index / segments;
 
-  auto profile = arena.allocate_span<Score>(4 * values);
+  u16 used_symbols = 0;
+  for (const SequenceView target : targets) {
+    for (const Base base : target) {
+      used_symbols |= static_cast<u16>(u16{1} << base.value);
+    }
+  }
+  std::array<u8, 16> profile_rows{};
+  usize profile_count = 0;
+  for (u8 symbol = 0; symbol < 15; ++symbol) {
+    if ((used_symbols & static_cast<u16>(u16{1} << symbol)) != 0) {
+      profile_rows[symbol] = static_cast<u8>(profile_count++);
+    }
+  }
+
+  auto profile = arena.allocate_span<Score>(profile_count * values);
   auto previous = arena.allocate_span<Score>(values);
   auto current = arena.allocate_span<Score>(values);
   auto gap_state = arena.allocate_span<Score>(values);
 
   std::fill(profile.begin(), profile.end(), ops.params.pad_score);
-  for (usize symbol = 0; symbol < 4; ++symbol) {
+  for (u8 symbol = 0; symbol < 15; ++symbol) {
+    if ((used_symbols & static_cast<u16>(u16{1} << symbol)) == 0) {
+      continue;
+    }
     for (usize query_index = 0; query_index < query.size(); ++query_index) {
       const usize segment = query_index % segments;
       const usize lane = query_index / segments;
-      profile[symbol * values + segment * lanes + lane] =
-          query[query_index].value == symbol ? ops.params.match : ops.params.mismatch;
+      profile[static_cast<usize>(profile_rows[symbol]) * values + segment * lanes + lane] =
+          bases_compatible(query[query_index], Base{static_cast<u8>(symbol)}) ? ops.params.match
+                                                                              : ops.params.mismatch;
     }
   }
 
@@ -180,7 +199,7 @@ void striped_kernel(SequenceView query,
     for (usize target_position = 1; target_position <= target.size(); ++target_position) {
       std::swap(previous, current);
       const Score *const substitutions =
-          profile.data() + target[target_position - 1].value * values;
+          profile.data() + profile_rows[target[target_position - 1].value] * values;
       const auto column_best = mode == AlignmentMode::Local
                                    ? striped_column<Score, true>(target_position,
                                                                  segments,

@@ -131,6 +131,68 @@ struct Base {
 
 static_assert(sizeof(Base) == sizeof(u8));
 
+inline constexpr u8 kBaseMask = 0x0f;
+inline constexpr u8 kBasePadding = 0x80;
+inline constexpr u8 kInvalidBase = 0xff;
+
+[[nodiscard]] constexpr Base iupac_base(unsigned char character) noexcept {
+  switch (character | 0x20) {
+  case 'a':
+    return {0x1};
+  case 'c':
+    return {0x2};
+  case 'm':
+    return {0x3};
+  case 'g':
+    return {0x4};
+  case 'r':
+    return {0x5};
+  case 's':
+    return {0x6};
+  case 'v':
+    return {0x7};
+  case 't':
+  case 'u':
+    return {0x8};
+  case 'w':
+    return {0x9};
+  case 'y':
+    return {0xa};
+  case 'h':
+    return {0xb};
+  case 'k':
+    return {0xc};
+  case 'd':
+    return {0xd};
+  case 'b':
+    return {0xe};
+  case 'n':
+    return {0};
+  default:
+    return {kInvalidBase};
+  }
+}
+
+[[nodiscard]] constexpr char iupac_character(Base base) noexcept {
+  constexpr char characters[] = {
+      'N', 'A', 'C', 'M', 'G', 'R', 'S', 'V', 'T', 'W', 'Y', 'H', 'K', 'D', 'B'};
+  return base.value < sizeof(characters) ? characters[base.value] : '\0';
+}
+
+[[nodiscard]] constexpr bool bases_compatible(Base lhs, Base rhs) noexcept {
+  return (lhs.value & rhs.value & kBaseMask) != 0;
+}
+
+[[nodiscard]] constexpr bool bases_identical(Base lhs, Base rhs) noexcept {
+  return lhs.value != 0 && lhs.value == rhs.value;
+}
+
+static_assert(iupac_base('A').value == 0x1);
+static_assert(iupac_base('u').value == 0x8);
+static_assert(iupac_base('N').value == 0);
+static_assert(iupac_base('?').value == kInvalidBase);
+static_assert(iupac_character(iupac_base('B')) == 'B');
+
 using SequenceView = std::span<const Base>;
 
 struct SequencePair {

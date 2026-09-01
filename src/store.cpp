@@ -53,21 +53,8 @@ std::expected<SequenceStore, std::string> SequenceStore::from_fasta(std::string_
         continue;
       }
 
-      Base base{};
-      switch (c | 0x20) {
-      case 'a':
-        base.value = 0;
-        break;
-      case 'c':
-        base.value = 1;
-        break;
-      case 'g':
-        base.value = 2;
-        break;
-      case 't':
-        base.value = 3;
-        break;
-      default:
+      const Base base = iupac_base(c);
+      if (base.value == kInvalidBase) {
         return std::unexpected("invalid DNA base at byte " + std::to_string(offset - 1));
       }
       store.bases_.push_back(base);

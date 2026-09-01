@@ -1,4 +1,6 @@
 #include <CLI/CLI.hpp>
+#include <limits>
+#include <optional>
 #include <print>
 #include <string>
 #include <string_view>
@@ -69,6 +71,11 @@ int main(int argc, char **argv) {
   std::string output_format_name = "auto";
   usize max_batch_size = 16;
   i32 score_threshold = 0;
+  i32 match_score = 2;
+  i32 mismatch_score = -1;
+  i32 gap_score = -2;
+  std::optional<i32> gap_open_score;
+  std::optional<i32> gap_extend_score;
 
   app.add_option("--target", target_fasta, "Target FASTA file")
       ->required()
@@ -83,6 +90,25 @@ int main(int argc, char **argv) {
       ->capture_default_str();
   app.add_option("--score-threshold", score_threshold, "Minimum score to traceback (inclusive)")
       ->capture_default_str();
+  const auto score_range = CLI::Range(static_cast<i32>(std::numeric_limits<i8>::min()),
+                                      static_cast<i32>(std::numeric_limits<i8>::max()));
+  const auto gap_range =
+      CLI::Range(static_cast<i32>(std::numeric_limits<i8>::min()), static_cast<i32>(0));
+  app.add_option("--match", match_score, "Match score")->check(score_range)->capture_default_str();
+  app.add_option("--mismatch", mismatch_score, "Mismatch score")
+      ->check(score_range)
+      ->capture_default_str();
+  auto *gap_option = app.add_option("--gap", gap_score, "Linear gap score")
+                         ->check(gap_range)
+                         ->capture_default_str();
+  auto *gap_open_option =
+      app.add_option("--gap-open", gap_open_score, "Score for opening a gap")->check(gap_range);
+  auto *gap_extend_option =
+      app.add_option("--gap-extend", gap_extend_score, "Score for extending a gap")
+          ->check(gap_range);
+  gap_option->excludes(gap_open_option)->excludes(gap_extend_option);
+  gap_open_option->needs(gap_extend_option);
+  gap_extend_option->needs(gap_open_option);
   app.add_option("--output-format", output_format_name, "Output format")
       ->check(CLI::IsMember({"auto", "sam", "bam", "cram", "blast6", "blast7"}))
       ->capture_default_str();
@@ -96,7 +122,15 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  auto scoring = ScoreScheme::simple_linear(2, -1, -2);
+  const i8 match = static_cast<i8>(match_score);
+  const i8 mismatch = static_cast<i8>(mismatch_score);
+  const auto scoring =
+      gap_open_score.has_value()
+          ? ScoreScheme::make(match,
+                              mismatch,
+                              static_cast<i8>(*gap_open_score),
+                              static_cast<i8>(*gap_extend_score))
+          : ScoreScheme::simple_linear(match, mismatch, static_cast<i8>(gap_score));
   if (!scoring) {
     std::print(stderr, "error: invalid scoring scheme\n");
     return 1;

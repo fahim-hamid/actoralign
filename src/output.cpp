@@ -95,9 +95,9 @@ using BamRecord = std::unique_ptr<bam1_t, BamRecordDeleter>;
 }
 
 [[nodiscard]] char base_character(Base base) {
-  constexpr char kBases[] = {'A', 'C', 'G', 'T'};
-  AA_CHECK(base.value < std::size(kBases), "invalid encoded DNA base");
-  return kBases[base.value];
+  const char character = iupac_character(base);
+  AA_CHECK(character != '\0', "invalid encoded DNA base");
+  return character;
 }
 
 [[nodiscard]] std::expected<OutputFormat, std::string> resolve_format(const OutputConfig &config) {
