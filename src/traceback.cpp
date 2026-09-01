@@ -209,7 +209,7 @@ HWY_NOINLINE bool fill_trace_table(SequenceView query,
   const usize lanes = hn::Lanes(ops.d);
   const usize score_values = query_extent + lanes + 1;
 
-  const auto padded = [](usize count) {
+  const auto padded = [lanes](usize count) {
     return ((count + lanes - 1) / lanes) * lanes;
   };
   const usize pitch = padded(requested_band + 1);

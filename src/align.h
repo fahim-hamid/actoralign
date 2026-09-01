@@ -1,10 +1,10 @@
 #pragma once
 
-#include <span>
 #include <vector>
 
 #include "arena.h"
 #include "base.h"
+#include "batch.h"
 #include "cigar.h"
 #include "score.h"
 
@@ -16,6 +16,21 @@ enum class AlignmentMode : u8 {
   SemiGlobalOverlap,
   SemiGlobalQueryFixed,
   SemiGlobalTargetFixed,
+};
+
+enum class AlignmentKernel : u8 {
+  Automatic,
+  Scalar,
+  Striped,
+  Scan,
+  Antidiagonal,
+  Interseq,
+};
+
+struct AlignConfig {
+  AlignmentMode mode = AlignmentMode::Local;
+  AlignmentKernel kernel = AlignmentKernel::Automatic;
+  i32 score_threshold = 0;
 };
 
 struct Alignment {
@@ -36,14 +51,21 @@ struct AlignmentScore {
   i32 score;
 };
 
+struct AlignedPair {
+  SequencePairId pair;
+  Alignment alignment;
+};
+
 struct AlignResult {
-  std::vector<Alignment> alignments;
+  std::vector<AlignedPair> pairs;
   std::vector<CigarOp> cigar_ops;
 };
 
-[[nodiscard]] AlignResult align(std::span<const SequencePair> pairs,
+[[nodiscard]] AlignResult align(const SequenceStore &queries,
+                                const SequenceStore &targets,
+                                const Batches &batches,
                                 const ScoreScheme &scoring,
-                                AlignmentMode mode,
+                                AlignConfig config,
                                 Arena &arena);
 
 } // namespace actoralign

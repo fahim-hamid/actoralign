@@ -5,6 +5,8 @@ project(actoralign LANGUAGES CXX)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(FetchContent)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(HTSLIB REQUIRED IMPORTED_TARGET htslib)
 
 FetchContent_Declare(
   CLI11
@@ -27,8 +29,10 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(CLI11 highway)
 
 add_library(actoralign_lib
+  src/align.cpp
   src/arena.cpp
   src/batch.cpp
+  src/output.cpp
   src/score.cpp
   src/store.cpp
   src/traceback.cpp
@@ -41,9 +45,8 @@ add_library(actoralign_lib
 )
 
 target_compile_features(actoralign_lib PUBLIC cxx_std_23)
-target_link_libraries(actoralign_lib PUBLIC hwy)
+target_link_libraries(actoralign_lib PUBLIC hwy PRIVATE PkgConfig::HTSLIB)
 target_include_directories(actoralign_lib PUBLIC src/)
 
 add_executable(actoralign src/main.cpp)
 target_link_libraries(actoralign PRIVATE actoralign_lib CLI11::CLI11)
-

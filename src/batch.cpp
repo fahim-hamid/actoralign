@@ -30,10 +30,11 @@ Batches batch(const SequenceStore &queries, const SequenceStore &targets, BatchC
     const usize rhs_query_length = queries.sequence(rhs.query).size();
     const usize rhs_target_length = targets.sequence(rhs.target).size();
 
-    const int lhs_query_bucket = std::bit_width(lhs_query_length);
-    const int rhs_query_bucket = std::bit_width(rhs_query_length);
-    if (lhs_query_bucket != rhs_query_bucket) {
-      return lhs_query_bucket > rhs_query_bucket;
+    if (lhs_query_length != rhs_query_length) {
+      return lhs_query_length > rhs_query_length;
+    }
+    if (lhs.query.value != rhs.query.value) {
+      return lhs.query.value < rhs.query.value;
     }
 
     const int lhs_target_bucket = std::bit_width(lhs_target_length);
@@ -42,16 +43,8 @@ Batches batch(const SequenceStore &queries, const SequenceStore &targets, BatchC
       return lhs_target_bucket > rhs_target_bucket;
     }
 
-    const u64 lhs_work = static_cast<u64>(lhs_query_length) * static_cast<u64>(lhs_target_length);
-    const u64 rhs_work = static_cast<u64>(rhs_query_length) * static_cast<u64>(rhs_target_length);
-    if (lhs_work != rhs_work) {
-      return lhs_work > rhs_work;
-    }
-    if (lhs_query_length != rhs_query_length) {
-      return lhs_query_length > rhs_query_length;
-    }
-    if (lhs.query.value != rhs.query.value) {
-      return lhs.query.value < rhs.query.value;
+    if (lhs_target_length != rhs_target_length) {
+      return lhs_target_length > rhs_target_length;
     }
     return lhs.target.value < rhs.target.value;
   });
@@ -59,13 +52,12 @@ Batches batch(const SequenceStore &queries, const SequenceStore &targets, BatchC
   usize first_pair = 0;
   while (first_pair < result.pairs.size()) {
     const auto &first = result.pairs[first_pair];
-    const int query_bucket = std::bit_width(queries.sequence(first.query).size());
     const int target_bucket = std::bit_width(targets.sequence(first.target).size());
 
     usize bucket_end = first_pair + 1;
     while (bucket_end < result.pairs.size()) {
       const auto &pair = result.pairs[bucket_end];
-      if (std::bit_width(queries.sequence(pair.query).size()) != query_bucket ||
+      if (pair.query.value != first.query.value ||
           std::bit_width(targets.sequence(pair.target).size()) != target_bucket) {
         break;
       }
