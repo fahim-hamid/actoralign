@@ -32,8 +32,14 @@ IncludeBlocks: Regroup
 IncludeCategories:
   - Regex: '^<.*>'
     Priority: 1
-  - Regex: '^".*"'
+  - Regex: '^"hwy/foreach_target\.h"'
     Priority: 2
+  - Regex: '^"hwy/highway\.h"'
+    Priority: 3
+  - Regex: '^"align/simd-inl\.h"'
+    Priority: 4
+  - Regex: '^".*"'
+    Priority: 5
 SortIncludes: CaseSensitive
 SortUsingDeclarations: LexicographicNumeric
 
