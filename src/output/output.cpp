@@ -1,10 +1,10 @@
 #include <algorithm>
 #include <cctype>
 #include <string_view>
-#include <tracy/Tracy.hpp>
 #include <utility>
 #include <variant>
 
+#include "instrument.h"
 #include "output/internal.h"
 
 namespace actoralign::output {
@@ -40,7 +40,6 @@ Writer &Writer::operator=(Writer &&) noexcept = default;
 Writer::~Writer() = default;
 
 std::expected<Format, std::string> resolve_format(const Config &config) {
-  ZoneScopedN("output.resolve_format");
   if (config.path.empty()) {
     return std::unexpected("output path must not be empty");
   }
@@ -79,7 +78,6 @@ std::expected<Format, std::string> resolve_format(const Config &config) {
 }
 
 std::expected<Writer, std::string> open(Config config, Context context) {
-  ZoneScopedN("output.open_writer");
   AA_ASSERT(!config.path.empty(), "output path must not be empty");
   AA_ASSERT(config.format != Format::Automatic, "output format must be resolved before opening");
 
@@ -117,8 +115,7 @@ std::expected<Writer, std::string> open(Config config, Context context) {
 }
 
 std::expected<void, std::string> write(Writer &writer, const QueryResult &result) {
-  ZoneScopedN("output.write_query");
-  ZoneValue(result.alignments.size());
+  AA_TIME(Output);
   AA_ASSERT(writer.state_ && !writer.state_->finished, "output writer is closed");
   AA_ASSERT(result.query.value == writer.state_->next_query,
             "query results must be written once in input order");
@@ -137,7 +134,7 @@ std::expected<void, std::string> write(Writer &writer, const QueryResult &result
 }
 
 std::expected<void, std::string> finish(Writer &writer) {
-  ZoneScopedN("output.finish_writer");
+  AA_TIME(Output);
   AA_ASSERT(writer.state_, "output writer has no state");
   if (writer.state_->finished) {
     return {};

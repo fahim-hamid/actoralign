@@ -1,0 +1,7 @@
+.git
+.jj
+build
+build-*
+benchmark-results
+**/__pycache__
+**/*.pyc

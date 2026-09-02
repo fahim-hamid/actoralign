@@ -8,11 +8,11 @@
 #include <deque>
 #include <memory>
 #include <mutex>
-#include <tracy/Tracy.hpp>
 #include <utility>
 #include <vector>
 
 #include "align/traceback/traceback.h"
+#include "instrument.h"
 #include "os/os.h"
 
 namespace actoralign::runtime {
@@ -57,7 +57,7 @@ struct WorkerScratch {
 Batches make_batches(const SequenceStore &queries,
                      const SequenceStore &targets,
                      usize max_batch_size) {
-  ZoneScopedN("runtime.make_batches");
+  AA_TIME(BatchBuild);
   AA_ASSERT(max_batch_size != 0, "batch size must be greater than zero");
 
   Batches result;
@@ -143,9 +143,7 @@ struct Worker {
 };
 
 void compute_batch(caf::stateful_actor<Worker> *self, usize batch_index) {
-  ZoneScopedN("batch.compute");
-  ZoneValue(batch_index);
-
+  AA_TIME(Batch);
   auto &state = self->state();
   const BatchInfo batch = state.run->batches.batches[batch_index];
   AA_ASSERT(batch.pair_begin < batch.pair_end && batch.pair_end <= state.run->batches.pairs.size(),
@@ -166,13 +164,9 @@ void compute_batch(caf::stateful_actor<Worker> *self, usize batch_index) {
     state.scratch.targets.push_back(target);
     batch_cells += static_cast<u64>(query.size()) * static_cast<u64>(target.size());
   }
-  TracyPlot("actoralign.batch.cells", static_cast<i64>(batch_cells));
-  TracyPlot("actoralign.batch.pairs", static_cast<i64>(batch_size));
-
   state.scratch.scores.resize(batch_size);
   {
-    ZoneScopedN("kernel.score");
-    ZoneValue(batch_cells);
+    AA_TIME_WORK(Kernel, batch_cells);
     score_batch(state.run->config.kernel,
                 query,
                 state.scratch.targets,
@@ -220,23 +214,19 @@ void compute_batch(caf::stateful_actor<Worker> *self, usize batch_index) {
     result.pairs.push_back({pair, alignment});
     ++alignment_count;
   }
-  TracyPlot("actoralign.batch.alignments", static_cast<i64>(alignment_count));
-  TracyPlot("actoralign.batch.cigar_ops", static_cast<i64>(result.cigar_ops.size()));
-  TracyPlot("actoralign.batch.traceback_failures", static_cast<i64>(traceback_failures));
+  AA_COUNT(Alignments, alignment_count);
+  AA_COUNT(CigarOps, result.cigar_ops.size());
+  AA_COUNT(TracebackFailures, traceback_failures);
 }
 
 caf::behavior compute_worker(caf::stateful_actor<Worker> *self,
                              std::shared_ptr<Run> run,
                              caf::actor coordinator) {
-#if defined(TRACY_ENABLE)
-  tracy::SetThreadName("compute");
-#endif
   self->state().run = std::move(run);
   self->state().coordinator = std::move(coordinator);
   return {
       [self](u64 batch_index) {
-        ZoneScopedN("actor.compute");
-        ZoneValue(batch_index);
+        AA_TIME(ActorCompute);
         auto &state = self->state();
         compute_batch(self, batch_index);
         self->mail(caf::actor_cast<caf::actor>(self), batch_index).send(state.coordinator);
@@ -250,13 +240,9 @@ caf::behavior compute_worker(caf::stateful_actor<Worker> *self,
 caf::behavior output_worker(caf::event_based_actor *self,
                             const std::shared_ptr<Run> &run,
                             const caf::actor &coordinator) {
-#if defined(TRACY_ENABLE)
-  tracy::SetThreadName("output");
-#endif
   return {
       [self, run, coordinator](u64 query) {
-        ZoneScopedN("actor.output.write");
-        ZoneValue(query);
+        AA_TIME(ActorOutput);
         auto written = output::write(run->writer, run->query_results[query]);
         std::string error;
         if (!written) {
@@ -268,7 +254,7 @@ caf::behavior output_worker(caf::event_based_actor *self,
         }
       },
       [self, run, coordinator](caf::close_atom) {
-        ZoneScopedN("actor.output.finish");
+        AA_TIME(ActorOutput);
         auto finished = output::finish(run->writer);
         std::string error;
         if (!finished) {
@@ -353,7 +339,6 @@ void close_idle(caf::event_based_actor *self, Coordinator &state) {
 }
 
 void complete(caf::stateful_actor<Coordinator> *self) {
-  ZoneScopedN("runtime.complete");
   auto &state = self->state();
   if (state.workers_alive != 0) {
     return;
@@ -371,8 +356,6 @@ void complete(caf::stateful_actor<Coordinator> *self) {
 }
 
 void assemble_query(Run &run, usize query) {
-  ZoneScopedN("runtime.assemble_query");
-  ZoneValue(query);
   output::QueryResult &result = run.query_results[query];
   usize pair_count = 0;
   usize cigar_count = 0;
@@ -419,10 +402,7 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
                           std::shared_ptr<Run> run,
                           caf::actor client,
                           usize worker_count) {
-#if defined(TRACY_ENABLE)
-  tracy::SetThreadName("coordinator");
-#endif
-  ZoneScopedN("actor.coordinator.start");
+  AA_TIME(ActorCoordinator);
   auto &state = self->state();
   state.run = std::move(run);
   state.client = std::move(client);
@@ -444,7 +424,7 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
 
   return {
       [self](u64 query, u64 target, i32 score, u32 query_end, u32 target_end, u8 status) {
-        ZoneScopedN("actor.coordinator.traceback_failure");
+        AA_TIME(ActorCoordinator);
         auto &state = self->state();
         ++state.traceback_failures;
         if (state.logged_traceback_failures < traceback_log_limit) {
@@ -462,8 +442,7 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
         }
       },
       [self](const caf::actor &compute, u64 batch_index) {
-        ZoneScopedN("actor.coordinator.batch_complete");
-        ZoneValue(batch_index);
+        AA_TIME(ActorCoordinator);
         auto &state = self->state();
         AA_ASSERT(batch_index < state.run->batch_results.size(), "invalid completed batch index");
         if (state.failed) {
@@ -486,7 +465,7 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
         write_ready(self, state);
       },
       [self](caf::ok_atom, std::string error) {
-        ZoneScopedN("actor.coordinator.output_finish");
+        AA_TIME(ActorCoordinator);
         auto &state = self->state();
         if (!error.empty()) {
           state.error = std::move(error);
@@ -495,8 +474,7 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
         complete(self);
       },
       [self](u64 query, std::string error) {
-        ZoneScopedN("actor.coordinator.output_complete");
-        ZoneValue(query);
+        AA_TIME(ActorCoordinator);
         auto &state = self->state();
         if (!error.empty()) {
           state.failed = true;
@@ -530,22 +508,17 @@ std::expected<void, std::string> align_to(const SequenceStore &queries,
                                           AlignConfig align_config,
                                           Config runtime_config,
                                           output::Writer writer) {
-  ZoneScopedN("runtime.align");
-  ZoneTextF("queries=%zu targets=%zu threads=%zu batch=%zu",
-            queries.size(),
-            targets.size(),
-            runtime_config.threads,
-            runtime_config.max_batch_size);
   AA_ASSERT(runtime_config.threads != 0, "runtime thread count must be greater than zero");
   AA_ASSERT(runtime_config.max_batch_size != 0, "batch size must be greater than zero");
 
   Batches batches = make_batches(queries, targets, runtime_config.max_batch_size);
   const usize batch_count = batches.batches.size();
   const usize worker_count = std::min(runtime_config.threads, batch_count);
-  TracyPlot("actoralign.run.queries", static_cast<i64>(queries.size()));
-  TracyPlot("actoralign.run.targets", static_cast<i64>(targets.size()));
-  TracyPlot("actoralign.run.batches", static_cast<i64>(batch_count));
-  TracyPlot("actoralign.run.workers", static_cast<i64>(worker_count));
+  AA_COUNT(Queries, queries.size());
+  AA_COUNT(Targets, targets.size());
+  AA_COUNT(Pairs, checked_mul(queries.size(), targets.size()));
+  AA_COUNT(Batches, batch_count);
+  AA_COUNT(Workers, worker_count);
 
   auto run = std::make_shared<Run>(Run{
       .queries = queries,
@@ -578,17 +551,13 @@ std::expected<void, std::string> align_to(const SequenceStore &queries,
     ++run->remaining_batches[query];
   }
 
-  {
-    ZoneScopedN("runtime.caf_init");
-    initialize_caf();
-  }
+  initialize_caf();
   caf::actor_system_config caf_config;
   caf_config.set("caf.scheduler.max-threads", 1u);
   caf_config.set("caf.logger.console.verbosity", "error");
   caf::actor_system system{caf_config};
   std::string error;
   {
-    ZoneScopedN("runtime.actors");
     caf::scoped_actor client{system};
     const caf::actor client_handle = caf::actor_cast<caf::actor>(client);
     system.spawn(coordinator, run, client_handle, worker_count);
@@ -596,10 +565,7 @@ std::expected<void, std::string> align_to(const SequenceStore &queries,
       error = std::move(result);
     });
   }
-  {
-    ZoneScopedN("runtime.actor_shutdown");
-    system.await_all_actors_done();
-  }
+  system.await_all_actors_done();
   if (!error.empty()) {
     return std::unexpected(std::move(error));
   }

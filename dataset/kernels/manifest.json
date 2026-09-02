@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "generator": "actoralign-kernel-v1",
+  "cases": [
+    {
+      "name": "short_many",
+      "description": "many short, uniformly sized sequences",
+      "query": "short_many.fasta",
+      "target": "short_many.fasta",
+      "queries": 256,
+      "targets": 256,
+      "query_bases": 65536,
+      "target_bases": 65536,
+      "cells": 4294967296,
+      "ambiguous_fraction": 0.02,
+      "batch_sizes": [
+        16
+      ]
+    },
+    {
+      "name": "medium_uniform",
+      "description": "uniform medium-length sequences",
+      "query": "medium_uniform.fasta",
+      "target": "medium_uniform.fasta",
+      "queries": 64,
+      "targets": 64,
+      "query_bases": 65536,
+      "target_bases": 65536,
+      "cells": 4294967296,
+      "ambiguous_fraction": 0.02,
+      "batch_sizes": [
+        1,
+        4,
+        8,
+        16,
+        32
+      ]
+    },
+    {
+      "name": "long_uniform",
+      "description": "few long sequences",
+      "query": "long_uniform.fasta",
+      "target": "long_uniform.fasta",
+      "queries": 8,
+      "targets": 8,
+      "query_bases": 65536,
+      "target_bases": 65536,
+      "cells": 4294967296,
+      "ambiguous_fraction": 0.02,
+      "batch_sizes": [
+        16
+      ]
+    },
+    {
+      "name": "skewed_lengths",
+      "description": "log-uniform sequence lengths that stress SIMD lane utilisation",
+      "query": "skewed_lengths.fasta",
+      "target": "skewed_lengths.fasta",
+      "queries": 64,
+      "targets": 64,
+      "query_bases": 126363,
+      "target_bases": 126363,
+      "cells": 15967607769,
+      "ambiguous_fraction": 0.02,
+      "batch_sizes": [
+        16
+      ]
+    },
+    {
+      "name": "iupac_dense",
+      "description": "medium sequences with dense ambiguous IUPAC bases",
+      "query": "iupac_dense.fasta",
+      "target": "iupac_dense.fasta",
+      "queries": 64,
+      "targets": 64,
+      "query_bases": 65536,
+      "target_bases": 65536,
+      "cells": 4294967296,
+      "ambiguous_fraction": 0.25,
+      "batch_sizes": [
+        16
+      ]
+    },
+    {
+      "name": "query_short",
+      "description": "short queries against long targets",
+      "query": "query_short_query.fasta",
+      "target": "query_short_target.fasta",
+      "queries": 64,
+      "targets": 64,
+      "query_bases": 16384,
+      "target_bases": 262144,
+      "cells": 4294967296,
+      "ambiguous_fraction": 0.02,
+      "batch_sizes": [
+        16
+      ]
+    },
+    {
+      "name": "query_long",
+      "description": "long queries against short targets",
+      "query": "query_long_query.fasta",
+      "target": "query_long_target.fasta",
+      "queries": 64,
+      "targets": 64,
+      "query_bases": 262144,
+      "target_bases": 16384,
+      "cells": 4294967296,
+      "ambiguous_fraction": 0.02,
+      "batch_sizes": [
+        16
+      ]
+    }
+  ]
+}

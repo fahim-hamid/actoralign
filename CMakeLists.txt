@@ -27,45 +27,7 @@ FetchContent_Declare(
   GIT_SHALLOW TRUE
 )
 
-set(ACTORALIGN_TRACY "OFF" CACHE STRING "Tracy profiling: OFF, MINIMAL, or FULL")
-set_property(CACHE ACTORALIGN_TRACY PROPERTY STRINGS OFF MINIMAL FULL)
-string(TOUPPER "${ACTORALIGN_TRACY}" ACTORALIGN_TRACY)
-if(NOT ACTORALIGN_TRACY MATCHES "^(OFF|MINIMAL|FULL)$")
-  message(FATAL_ERROR "ACTORALIGN_TRACY must be OFF, MINIMAL, or FULL")
-endif()
-
-if(ACTORALIGN_TRACY STREQUAL "OFF")
-  set(TRACY_ENABLE OFF CACHE BOOL "" FORCE)
-else()
-  set(TRACY_ENABLE ON CACHE BOOL "" FORCE)
-endif()
-set(TRACY_ON_DEMAND ON CACHE BOOL "" FORCE)
-set(TRACY_STATIC ON CACHE BOOL "" FORCE)
-set(TRACY_ONLY_LOCALHOST ON CACHE BOOL "" FORCE)
-set(TRACY_NO_BROADCAST ON CACHE BOOL "" FORCE)
-if(ACTORALIGN_TRACY STREQUAL "FULL")
-  set(TRACY_NO_CALLSTACK OFF CACHE BOOL "" FORCE)
-  set(TRACY_NO_CODE_TRANSFER OFF CACHE BOOL "" FORCE)
-  set(TRACY_NO_CONTEXT_SWITCH OFF CACHE BOOL "" FORCE)
-  set(TRACY_NO_SAMPLING OFF CACHE BOOL "" FORCE)
-  set(TRACY_NO_SYSTEM_TRACING OFF CACHE BOOL "" FORCE)
-  set(TRACY_NO_CRASH_HANDLER OFF CACHE BOOL "" FORCE)
-else()
-  set(TRACY_NO_CALLSTACK ON CACHE BOOL "" FORCE)
-  set(TRACY_NO_CODE_TRANSFER ON CACHE BOOL "" FORCE)
-  set(TRACY_NO_CONTEXT_SWITCH ON CACHE BOOL "" FORCE)
-  set(TRACY_NO_SAMPLING ON CACHE BOOL "" FORCE)
-  set(TRACY_NO_SYSTEM_TRACING ON CACHE BOOL "" FORCE)
-  set(TRACY_NO_CRASH_HANDLER ON CACHE BOOL "" FORCE)
-endif()
-FetchContent_Declare(
-  Tracy
-  GIT_REPOSITORY https://github.com/wolfpld/tracy.git
-  GIT_TAG v0.13.1
-  GIT_SHALLOW TRUE
-)
-
-FetchContent_MakeAvailable(CLI11 highway Tracy)
+FetchContent_MakeAvailable(CLI11 highway)
 set_target_properties(hwy_list_targets hwy_test PROPERTIES EXCLUDE_FROM_ALL TRUE)
 
 if(NOT CAF_FOUND)
@@ -83,6 +45,7 @@ if(NOT CAF_FOUND)
 endif()
 
 add_library(actoralign_core
+  src/instrument.cpp
   src/input/input.cpp
   src/os/os.cpp
   src/align/align.cpp
@@ -104,7 +67,7 @@ add_library(actoralign_core
 )
 
 target_compile_features(actoralign_core PUBLIC cxx_std_23)
-target_link_libraries(actoralign_core PUBLIC Tracy::TracyClient PRIVATE hwy CAF::core PkgConfig::HTSLIB)
+target_link_libraries(actoralign_core PRIVATE hwy CAF::core PkgConfig::HTSLIB)
 target_include_directories(actoralign_core PUBLIC src/)
 
 add_executable(actoralign src/cli.cpp)

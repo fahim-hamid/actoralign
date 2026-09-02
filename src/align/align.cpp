@@ -1,7 +1,5 @@
 #include "align/align.h"
 
-#include <tracy/Tracy.hpp>
-
 #include "align/internal.h"
 
 namespace actoralign {
@@ -22,26 +20,16 @@ void score_batch(AlignmentKernel kernel,
   }
 
   switch (kernel) {
-  case AlignmentKernel::Scalar: {
-    ZoneScopedN("kernel.scalar");
+  case AlignmentKernel::Scalar:
     return scalar(query, targets, scoring, mode, arena, output);
-  }
-  case AlignmentKernel::Striped: {
-    ZoneScopedN("kernel.striped");
+  case AlignmentKernel::Striped:
     return striped_i32(query, targets, scoring, mode, arena, output);
-  }
-  case AlignmentKernel::Scan: {
-    ZoneScopedN("kernel.scan");
+  case AlignmentKernel::Scan:
     return scan_i32(query, targets, scoring, mode, arena, output);
-  }
-  case AlignmentKernel::Antidiagonal: {
-    ZoneScopedN("kernel.antidiagonal");
+  case AlignmentKernel::Antidiagonal:
     return antidiagonal_i32(query, targets, scoring, mode, arena, output);
-  }
-  case AlignmentKernel::Interseq: {
-    ZoneScopedN("kernel.interseq");
+  case AlignmentKernel::Interseq:
     return interseq_i32(query, targets, scoring, mode, arena, output);
-  }
   case AlignmentKernel::Automatic:
     break;
   }

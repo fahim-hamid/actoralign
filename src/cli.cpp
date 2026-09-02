@@ -4,9 +4,9 @@
 #include <optional>
 #include <print>
 #include <string>
-#include <tracy/Tracy.hpp>
 
 #include "input/input.h"
+#include "instrument.h"
 #include "os/os.h"
 #include "output/output.h"
 #include "runtime/runtime.h"
@@ -14,10 +14,8 @@
 int main(int argc, char **argv) {
   using namespace actoralign;
 
-  TracySetProgramName("actoralign");
-#if defined(TRACY_ENABLE)
-  tracy::SetThreadName("main");
-#endif
+  instrument::init();
+  AA_TIME(Run);
 
   CLI::App app{"Pairwise sequence alignment"};
   std::string target_fasta;
@@ -97,26 +95,8 @@ int main(int argc, char **argv) {
       ->default_str("auto");
   CLI11_PARSE(app, argc, argv);
 
-  ZoneScopedN("run");
-  TracyPlotConfig("actoralign.batch.cells", tracy::PlotFormatType::Number, false, false, 0x3B82F6);
-  TracyPlotConfig("actoralign.batch.pairs", tracy::PlotFormatType::Number, false, false, 0x65C466);
-  TracyPlotConfig(
-      "actoralign.batch.alignments", tracy::PlotFormatType::Number, false, false, 0xF6C445);
-  TracyPlotConfig(
-      "actoralign.batch.cigar_ops", tracy::PlotFormatType::Number, false, false, 0xE98B4B);
-  TracyPlotConfig(
-      "actoralign.batch.traceback_failures", tracy::PlotFormatType::Number, false, false, 0xE44C4C);
-  TracyPlotConfig(
-      "actoralign.traceback.band", tracy::PlotFormatType::Number, false, false, 0xA66DD4);
-
-  auto queries = [&] {
-    ZoneScopedN("input.query");
-    return input::read_fasta(query_fasta);
-  }();
-  auto targets = [&] {
-    ZoneScopedN("input.target");
-    return input::read_fasta(target_fasta);
-  }();
+  auto queries = input::read_fasta(query_fasta);
+  auto targets = input::read_fasta(target_fasta);
   if (!queries || !targets) {
     const std::string &error = !queries ? queries.error() : targets.error();
     std::print(stderr, "error: {}\n", error);
@@ -143,17 +123,14 @@ int main(int argc, char **argv) {
     return 1;
   }
   output_config.format = *resolved_format;
-  auto writer = [&] {
-    ZoneScopedN("output.open");
-    return output::open(std::move(output_config),
-                        {
-                            .queries = *queries,
-                            .targets = *targets,
-                            .scoring = scoring,
-                            .mode = align_config.mode,
-                            .target_fasta_path = target_fasta,
-                        });
-  }();
+  auto writer = output::open(std::move(output_config),
+                             {
+                                 .queries = *queries,
+                                 .targets = *targets,
+                                 .scoring = scoring,
+                                 .mode = align_config.mode,
+                                 .target_fasta_path = target_fasta,
+                             });
   if (!writer) {
     std::print(stderr, "error: {}\n", writer.error());
     return 1;

@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <tracy/Tracy.hpp>
 #include <type_traits>
 
 #undef HWY_TARGET_INCLUDE
@@ -14,6 +13,7 @@
 #include "align/simd-inl.h"
 
 #include "align/internal.h"
+#include "instrument.h"
 
 HWY_BEFORE_NAMESPACE();
 namespace actoralign {
@@ -504,16 +504,14 @@ template <typename Score>
     TraceTable trace{};
     bool found;
     {
-      ZoneScopedN("traceback.dp");
-      ZoneValue(requested_band);
-      TracyPlot("actoralign.traceback.band", static_cast<i64>(requested_band));
+      AA_TIME(TracebackDp);
+      AA_COUNT(TracebackAttempts, 1);
       found = HWY_DYNAMIC_DISPATCH_T(FillTraceTable)(
           query, target, endpoint, scoring, mode, arena, trace, requested_band);
     }
     if (found) {
-      ZoneScopedN("traceback.cigar");
+      AA_TIME(Cigar);
       const TracebackStatus status = build_cigar(query, target, endpoint, trace, alignment, cigar);
-      ZoneValue(cigar.ops.size());
       return status;
     }
     const usize band = trace.pitch - 1;
@@ -535,8 +533,7 @@ TracebackStatus traceback(SequenceView query,
                           Arena &arena,
                           Alignment &alignment,
                           CigarSequence &cigar) {
-  ZoneScopedN("traceback");
-  ZoneValue(endpoint.score);
+  AA_TIME(Traceback);
   return traceback_width<i16>(query, target, endpoint, scoring, mode, arena, alignment, cigar);
 }
 
