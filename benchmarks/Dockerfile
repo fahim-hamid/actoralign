@@ -1,22 +1,27 @@
 FROM ubuntu:24.04
 
 ARG LLVM_VERSION=23
-ARG PARASAIL_REF=v2.6.2
-ARG SEQAN_REF=3.4.2
-ARG SWIPE_REF=v2.1.1
+ARG BUILD_JOBS=32
+ARG CAF_VERSION=1.1.0
+ARG PARASAIL_VERSION=2.6.2+dfsg-1ubuntu2
+ARG SEQAN_VERSION=3.4.2
+ARG SWIPE_VERSION=2.1.1
 ARG SW_ACTORS_REF=f0bc71f1a23031918336cf7cde2709a79a89b75b
-ARG BLAST_REF=2.17.0
+ARG BLAST_VERSION=2.17.0
+
+RUN test "$(dpkg --print-architecture)" = amd64
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      autoconf automake build-essential ca-certificates cmake curl git gnupg libtool make \
-      ninja-build pkg-config python3 zlib1g-dev libbz2-dev libcurl4-openssl-dev libhts-dev \
-      libssl-dev libzstd-dev \
+      build-essential ca-certificates cmake curl git gnupg libssl-dev make ninja-build \
+      parasail=${PARASAIL_VERSION} libparasail8t64=${PARASAIL_VERSION} python3 \
+      xz-utils zlib1g-dev \
     && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings/llvm.asc \
-    && echo "deb [signed-by=/usr/share/keyrings/llvm.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main" > /etc/apt/sources.list.d/llvm.list \
+    && echo "deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main" > /etc/apt/sources.list.d/llvm.list \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      clang-${LLVM_VERSION} lld-${LLVM_VERSION} libomp-${LLVM_VERSION}-dev \
+      clang-${LLVM_VERSION} libc++-${LLVM_VERSION}-dev libc++abi-${LLVM_VERSION}-dev \
+      libomp-${LLVM_VERSION}-dev lld-${LLVM_VERSION} \
     && rm -rf /var/lib/apt/lists/*
 
 ENV CC=clang-${LLVM_VERSION}
@@ -25,65 +30,95 @@ ENV PATH=/opt/bench/bin:${PATH}
 ENV LD_LIBRARY_PATH=/opt/bench/lib:/opt/bench/lib64
 WORKDIR /opt/source
 
-RUN git clone --filter=blob:none https://github.com/actor-framework/actor-framework.git caf \
-    && git -C caf checkout 1.0.2 \
-    && cd caf \
-    && ./configure --prefix=/opt/bench --cc=${CC} --cxx=${CXX} \
-    && cmake --build build --parallel \
-    && cmake --install build
+RUN install -d /opt/bench/bin
 
-RUN git clone --filter=blob:none https://github.com/jeffdaily/parasail.git parasail \
-    && git -C parasail checkout ${PARASAIL_REF} \
-    && cd parasail \
-    && autoreconf -fi \
-    && ./configure --prefix=/opt/bench CC=${CC} CXX=${CXX} \
-      CFLAGS="-O3 -march=native -DNDEBUG" CXXFLAGS="-O3 -march=native -DNDEBUG" \
-    && make -j"$(nproc)" \
-    && make install
+RUN git clone --depth 1 --branch ${CAF_VERSION} \
+      https://github.com/actor-framework/actor-framework.git caf \
+    && cmake -S caf -B caf/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=${CC} \
+      -DCMAKE_CXX_COMPILER=${CXX} \
+      -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -DNDEBUG -stdlib=libc++ -include cstdlib" \
+      -DCMAKE_INSTALL_PREFIX=/opt/bench \
+      -DCAF_ENABLE_EXAMPLES=OFF \
+      -DCAF_ENABLE_IO_MODULE=OFF \
+      -DCAF_ENABLE_NET_MODULE=OFF \
+      -DCAF_ENABLE_TESTING=OFF \
+      -DBUILD_SHARED_LIBS=OFF \
+    && cmake --build caf/build --parallel ${BUILD_JOBS} \
+    && cmake --install caf/build \
+    && rm -rf caf
 
-RUN git clone --filter=blob:none https://github.com/torognes/swipe.git swipe \
-    && git -C swipe checkout ${SWIPE_REF} \
-    && make -C swipe swipe CXX=${CXX} CXXFLAGS="-Wall -O3 -march=native -DNDEBUG" \
-    && install swipe/swipe /opt/bench/bin/swipe
+RUN git clone --depth 1 --branch 1.0.2 \
+      https://github.com/actor-framework/actor-framework.git sw-actors-caf \
+    && cmake -S sw-actors-caf -B sw-actors-caf/build -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_C_COMPILER=${CC} \
+      -DCMAKE_CXX_COMPILER=${CXX} \
+      -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -DNDEBUG -include cstdlib" \
+      -DCMAKE_INSTALL_PREFIX=/opt/sw-actors-caf \
+      -DCAF_ENABLE_EXAMPLES=OFF \
+      -DCAF_ENABLE_IO_MODULE=ON \
+      -DCAF_ENABLE_NET_MODULE=OFF \
+      -DCAF_ENABLE_TESTING=OFF \
+      -DBUILD_SHARED_LIBS=OFF \
+    && cmake --build sw-actors-caf/build --parallel ${BUILD_JOBS} \
+    && cmake --install sw-actors-caf/build \
+    && rm -rf sw-actors-caf
 
-RUN git clone --filter=blob:none https://git.cs.usask.ca/numerical_simulations_lab/actors/papers/sw-actors.git sw-actors \
+RUN curl -fsSL \
+      "https://github.com/torognes/swipe/releases/download/v${SWIPE_VERSION}/swipe-${SWIPE_VERSION}-linux-x86_64" \
+      -o swipe \
+    && echo "bfd5334a97c6d389f3e6db2cf5d6790a24a180e2d8c30f1538b7d9cc18c1e4e4  swipe" | sha256sum --check --status \
+    && install -m 755 swipe /opt/bench/bin/swipe \
+    && rm swipe
+
+RUN git clone https://git.cs.usask.ca/numerical_simulations_lab/actors/papers/sw-actors.git sw-actors \
     && git -C sw-actors checkout ${SW_ACTORS_REF} \
-    && make -C sw-actors CXX=${CXX} \
-      CXXFLAGS="-std=c++17 -O3 -march=native -DNDEBUG -Iinclude -I/opt/bench/include -L/opt/bench/lib -L/opt/bench/lib64" \
-    && install sw-actors/build/swActor /opt/bench/bin/swActor
+    && make -C sw-actors -j"${BUILD_JOBS}" CXX=${CXX} \
+      CXXFLAGS="-std=c++17 -O3 -march=native -DNDEBUG -Iinclude -I/opt/sw-actors-caf/include -L/opt/sw-actors-caf/lib -L/opt/sw-actors-caf/lib64" \
+      LIBS="-lcaf_io -lcaf_core" \
+    && install sw-actors/build/swActor /opt/bench/bin/swActor \
+    && rm -rf sw-actors
 
-RUN git clone --filter=blob:none https://github.com/seqan/seqan3.git seqan3 \
-    && git -C seqan3 checkout ${SEQAN_REF} \
-    && git -C seqan3 submodule update --init --recursive
+RUN curl -fsSL \
+      "https://github.com/seqan/seqan3/releases/download/${SEQAN_VERSION}/seqan3-${SEQAN_VERSION}-Linux.tar.xz" \
+      -o seqan.tar.xz \
+    && echo "ca238d213f3185b60ef7cc57219069c64097b224437c0a0438eb751a93c09bdf  seqan.tar.xz" | sha256sum --check --status \
+    && tar -xJf seqan.tar.xz
 
 COPY benchmarks/CMakeLists.txt benchmarks/seqan.cpp /opt/source/benchmark-tools/
 RUN cmake -S /opt/source/benchmark-tools -B /opt/source/benchmark-tools/build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_PREFIX_PATH=/opt/source/seqan3/cmake \
+      -DCMAKE_CXX_COMPILER=${CXX} \
       -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -DNDEBUG" \
-    && cmake --build /opt/source/benchmark-tools/build --parallel \
-    && install /opt/source/benchmark-tools/build/seqan-bench /opt/bench/bin/seqan-bench
+      -DCMAKE_PREFIX_PATH="/opt/source/seqan3-${SEQAN_VERSION}-Linux" \
+    && cmake --build /opt/source/benchmark-tools/build --parallel ${BUILD_JOBS} \
+    && install /opt/source/benchmark-tools/build/seqan-bench /opt/bench/bin/seqan-bench \
+    && rm -rf /opt/source/benchmark-tools \
+      "/opt/source/seqan3-${SEQAN_VERSION}-Linux" /opt/source/seqan.tar.xz
 
 RUN curl -fsSL \
-      "https://ftp.ncbi.nlm.nih.gov/blast/executables/blast+/${BLAST_REF}/ncbi-blast-${BLAST_REF}+-src.tar.gz" \
+      "https://ftp.ncbi.nlm.nih.gov/blast/executables/blast+/${BLAST_VERSION}/ncbi-blast-${BLAST_VERSION}+-x64-linux.tar.gz" \
       -o blast.tar.gz \
+    && echo "3888112d8207831aa47371d93583c601f058f88b5db22dc782438b039a3a411b  blast.tar.gz" | sha256sum --check --status \
     && tar -xzf blast.tar.gz \
-    && cd "ncbi-blast-${BLAST_REF}+-src/c++" \
-    && CC=${CC} CXX=${CXX} CFLAGS="-O3 -march=native -DNDEBUG" \
-      CXXFLAGS="-O3 -march=native -DNDEBUG" ./configure --prefix=/opt/bench \
-    && cd ReleaseMT/build \
-    && make -j"$(nproc)" all_r \
-    && install ../bin/blastn ../bin/makeblastdb /opt/bench/bin/ \
-    && cd /opt/source \
-    && rm -rf blast.tar.gz "ncbi-blast-${BLAST_REF}+-src"
+    && install "ncbi-blast-${BLAST_VERSION}+/bin/blastn" \
+      "ncbi-blast-${BLAST_VERSION}+/bin/makeblastdb" /opt/bench/bin/ \
+    && rm -rf blast.tar.gz "ncbi-blast-${BLAST_VERSION}+"
 
 COPY . /opt/actoralign
 WORKDIR /opt/actoralign
 RUN cmake -S . -B build-bench -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -DNDEBUG" \
-    && cmake --build build-bench --target actoralign --parallel \
-    && python3 dataset/kernels/generate.py --check
+      -DCMAKE_CXX_COMPILER=${CXX} \
+      -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -DNDEBUG -stdlib=libc++ -Wno-c2y-extensions" \
+      -DCMAKE_PREFIX_PATH=/opt/bench \
+    && cmake --build build-bench --target actoralign --parallel ${BUILD_JOBS} \
+    && python3 dataset/kernels/generate.py --check \
+    && build-bench/actoralign --help >/dev/null \
+    && seqan-bench --version \
+    && blastn -version
 
 ENTRYPOINT ["python3", "benchmarks/benchmark.py"]
 CMD ["--help"]

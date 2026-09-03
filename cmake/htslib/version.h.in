@@ -1,0 +1,3 @@
+#pragma once
+
+#define HTS_VERSION_TEXT "1.24"

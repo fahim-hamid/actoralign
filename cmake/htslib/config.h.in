@@ -1,0 +1,30 @@
+#pragma once
+
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 600
+#endif
+
+#define HAVE_LIBZ 1
+
+#if defined(__GNUC__) || defined(__clang__)
+#define HAVE___BUILTIN_CLZ 1
+#define HAVE___BUILTIN_PREFETCH 1
+#endif
+
+#if defined(__unix__) || defined(__APPLE__)
+#define HAVE_DRAND48 1
+#define HAVE_FSYNC 1
+#define HAVE_GETPAGESIZE 1
+#define HAVE_GMTIME_R 1
+#define HAVE_MMAP 1
+#define HAVE_POSIX_MEMALIGN 1
+#endif
+
+#if defined(__linux__)
+#define HAVE_FDATASYNC 1
+#define HAVE_GETAUXVAL 1
+#endif
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+#define _FILE_OFFSET_BITS 64
+#endif

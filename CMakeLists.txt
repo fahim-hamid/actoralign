@@ -1,13 +1,13 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(actoralign LANGUAGES CXX)
+project(actoralign LANGUAGES C CXX)
 
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(FetchContent)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(HTSLIB REQUIRED IMPORTED_TARGET htslib)
 find_package(CAF 1.1 CONFIG QUIET COMPONENTS core)
+
+include(cmake/htslib.cmake)
 
 FetchContent_Declare(
   CLI11
@@ -67,7 +67,7 @@ add_library(actoralign_core
 )
 
 target_compile_features(actoralign_core PUBLIC cxx_std_23)
-target_link_libraries(actoralign_core PRIVATE hwy CAF::core PkgConfig::HTSLIB)
+target_link_libraries(actoralign_core PRIVATE hwy CAF::core HTSlib::HTSlib)
 target_include_directories(actoralign_core PUBLIC src/)
 
 add_executable(actoralign src/cli.cpp)
