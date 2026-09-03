@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <map>
 #include <thread>
+#include <tuple>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -13,7 +16,9 @@
 #include <unistd.h>
 #else
 #include <charconv>
+#include <filesystem>
 #include <fstream>
+#include <sched.h>
 #include <string>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -30,31 +35,101 @@ constexpr usize default_reservation() {
 }
 
 #ifdef __linux__
-usize cpu_list_count(std::string_view list) {
-  usize count = 0;
-  while (!list.empty()) {
-    const usize separator = list.find(',');
-    const std::string_view entry = list.substr(0, separator);
-    const usize dash = entry.find('-');
-    const std::string_view first_text = entry.substr(0, dash);
-    const std::string_view last_text =
-        dash == std::string_view::npos ? first_text : entry.substr(dash + 1);
-    u32 first = 0;
-    u32 last = 0;
-    const auto first_result =
-        std::from_chars(first_text.data(), first_text.data() + first_text.size(), first);
-    const auto last_result =
-        std::from_chars(last_text.data(), last_text.data() + last_text.size(), last);
-    if (first_result.ec != std::errc{} || last_result.ec != std::errc{} || last < first) {
-      return 0;
+struct CpuTopology {
+  std::vector<u32> workers;
+  usize physical_count = 0;
+};
+
+struct Core {
+  u32 node;
+  std::vector<u32> threads;
+};
+
+bool read_u32(const std::filesystem::path &path, u32 &value) {
+  std::ifstream input{path};
+  return static_cast<bool>(input >> value);
+}
+
+u32 cpu_node(u32 cpu, u32 fallback) {
+  const std::filesystem::path path =
+      std::filesystem::path{"/sys/devices/system/cpu"} / std::format("cpu{}", cpu);
+  std::error_code error;
+  for (std::filesystem::directory_iterator entry{path, error}, end; entry != end && !error;
+       entry.increment(error)) {
+    const std::string name = entry->path().filename().string();
+    if (!name.starts_with("node")) {
+      continue;
     }
-    count = checked_add(count, static_cast<usize>(last - first) + 1);
-    if (separator == std::string_view::npos) {
-      break;
+    u32 node = 0;
+    const std::string_view number{name.data() + 4, name.size() - 4};
+    const auto parsed = std::from_chars(number.data(), number.data() + number.size(), node);
+    if (parsed.ec == std::errc{} && parsed.ptr == number.data() + number.size()) {
+      return node;
     }
-    list.remove_prefix(separator + 1);
   }
-  return count;
+  return fallback;
+}
+
+CpuTopology detect_topology() {
+  cpu_set_t allowed;
+  CPU_ZERO(&allowed);
+  if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+    return {};
+  }
+
+  std::map<std::tuple<u32, u32>, Core> cores;
+  std::vector<u32> allowed_cpus;
+  for (u32 cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (!CPU_ISSET(cpu, &allowed)) {
+      continue;
+    }
+    allowed_cpus.push_back(cpu);
+  }
+  for (const u32 cpu : allowed_cpus) {
+    const std::filesystem::path topology =
+        std::filesystem::path{"/sys/devices/system/cpu"} / std::format("cpu{}/topology", cpu);
+    u32 package = 0;
+    u32 core = 0;
+    if (!read_u32(topology / "physical_package_id", package) ||
+        !read_u32(topology / "core_id", core)) {
+      const usize count = allowed_cpus.size();
+      return {.workers = std::move(allowed_cpus), .physical_count = count};
+    }
+    auto [position, inserted] =
+        cores.try_emplace(std::tuple{package, core}, Core{cpu_node(cpu, package), {}});
+    position->second.threads.push_back(cpu);
+  }
+
+  std::map<u32, std::vector<Core>> nodes;
+  usize maximum_cores = 0;
+  usize maximum_siblings = 0;
+  for (auto &[_, core] : cores) {
+    std::ranges::sort(core.threads);
+    maximum_siblings = std::max(maximum_siblings, core.threads.size());
+    nodes[core.node].push_back(std::move(core));
+  }
+  for (const auto &[_, node_cores] : nodes) {
+    maximum_cores = std::max(maximum_cores, node_cores.size());
+  }
+
+  CpuTopology result;
+  result.physical_count = cores.size();
+  result.workers.reserve(allowed_cpus.size());
+  for (usize sibling = 0; sibling < maximum_siblings; ++sibling) {
+    for (usize core_index = 0; core_index < maximum_cores; ++core_index) {
+      for (const auto &[_, node_cores] : nodes) {
+        if (core_index < node_cores.size() && sibling < node_cores[core_index].threads.size()) {
+          result.workers.push_back(node_cores[core_index].threads[sibling]);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+const CpuTopology &cpu_topology() {
+  static const CpuTopology topology = detect_topology();
+  return topology;
 }
 #endif
 } // namespace
@@ -68,16 +143,35 @@ usize os::processor_count() noexcept {
     return physical;
   }
 #elif defined(__linux__)
-  std::ifstream siblings_file{"/sys/devices/system/cpu/cpu0/topology/thread_siblings_list"};
-  std::string siblings_text;
-  if (siblings_file >> siblings_text) {
-    const usize siblings = cpu_list_count(siblings_text);
-    if (siblings != 0) {
-      return std::max<usize>(1, logical / siblings);
-    }
+  const usize physical = cpu_topology().physical_count;
+  if (physical != 0) {
+    return physical;
   }
 #endif
   return logical;
+}
+
+std::span<const u32> os::worker_cpus() noexcept {
+#ifdef __linux__
+  return cpu_topology().workers;
+#else
+  return {};
+#endif
+}
+
+bool os::bind_current_thread(u32 cpu) noexcept {
+#ifdef __linux__
+  if (cpu >= CPU_SETSIZE) {
+    return false;
+  }
+  cpu_set_t selected;
+  CPU_ZERO(&selected);
+  CPU_SET(cpu, &selected);
+  return sched_setaffinity(0, sizeof(selected), &selected) == 0;
+#else
+  static_cast<void>(cpu);
+  return false;
+#endif
 }
 
 Arena::Arena()

@@ -1,11 +1,13 @@
 #include "runtime/runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <caf/all.hpp>
 #include <caf/log/level.hpp>
 #include <caf/logger.hpp>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -17,6 +19,9 @@
 
 namespace actoralign::runtime {
 namespace {
+
+constexpr u32 any_cpu = std::numeric_limits<u32>::max();
+std::atomic_flag affinity_warning = ATOMIC_FLAG_INIT;
 
 void initialize_caf() {
   static std::once_flag once;
@@ -140,6 +145,8 @@ struct Worker {
   caf::actor coordinator;
   Arena arena;
   WorkerScratch scratch;
+  u32 cpu = any_cpu;
+  bool affinity_initialized = false;
 };
 
 void compute_batch(caf::stateful_actor<Worker> *self, usize batch_index) {
@@ -221,13 +228,25 @@ void compute_batch(caf::stateful_actor<Worker> *self, usize batch_index) {
 
 caf::behavior compute_worker(caf::stateful_actor<Worker> *self,
                              std::shared_ptr<Run> run,
-                             caf::actor coordinator) {
+                             caf::actor coordinator,
+                             u32 cpu) {
   self->state().run = std::move(run);
   self->state().coordinator = std::move(coordinator);
+  self->state().cpu = cpu;
   return {
       [self](u64 batch_index) {
         AA_TIME(ActorCompute);
         auto &state = self->state();
+        if (!state.affinity_initialized) {
+          state.affinity_initialized = true;
+          if (state.cpu != any_cpu && !os::bind_current_thread(state.cpu) &&
+              !affinity_warning.test_and_set(std::memory_order_relaxed)) {
+            caf::logger::log(caf::log::level::warning,
+                             "actoralign",
+                             "failed to bind compute workers to CPUs; continuing without "
+                             "affinity");
+          }
+        }
         compute_batch(self, batch_index);
         self->mail(caf::actor_cast<caf::actor>(self), batch_index).send(state.coordinator);
       },
@@ -401,9 +420,10 @@ void assemble_query(Run &run, usize query) {
 caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
                           std::shared_ptr<Run> run,
                           caf::actor client,
-                          usize worker_count) {
+                          std::vector<u32> worker_cpus) {
   AA_TIME(ActorCoordinator);
   auto &state = self->state();
+  const usize worker_count = worker_cpus.size();
   state.run = std::move(run);
   state.client = std::move(client);
   state.workers_alive = worker_count;
@@ -411,9 +431,9 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
 
   const caf::actor coordinator_handle = caf::actor_cast<caf::actor>(self);
   state.writer = self->spawn<caf::detached>(output_worker, state.run, coordinator_handle);
-  for (usize index = 0; index < worker_count; ++index) {
+  for (const u32 cpu : worker_cpus) {
     state.idle_workers.push_back(
-        self->spawn<caf::detached>(compute_worker, state.run, coordinator_handle));
+        self->spawn<caf::detached>(compute_worker, state.run, coordinator_handle, cpu));
   }
   admit_queries(state);
   dispatch(self, state);
@@ -513,7 +533,15 @@ std::expected<void, std::string> align_to(const SequenceStore &queries,
 
   Batches batches = make_batches(queries, targets, runtime_config.max_batch_size);
   const usize batch_count = batches.batches.size();
-  const usize worker_count = std::min(runtime_config.threads, batch_count);
+  usize worker_count = std::min(runtime_config.threads, batch_count);
+  const std::span<const u32> available_cpus = os::worker_cpus();
+  if (!available_cpus.empty()) {
+    worker_count = std::min(worker_count, available_cpus.size());
+  }
+  std::vector<u32> worker_cpus(worker_count, any_cpu);
+  if (!available_cpus.empty()) {
+    std::ranges::copy(available_cpus.first(worker_count), worker_cpus.begin());
+  }
   AA_COUNT(Queries, queries.size());
   AA_COUNT(Targets, targets.size());
   AA_COUNT(Pairs, checked_mul(queries.size(), targets.size()));
@@ -560,7 +588,7 @@ std::expected<void, std::string> align_to(const SequenceStore &queries,
   {
     caf::scoped_actor client{system};
     const caf::actor client_handle = caf::actor_cast<caf::actor>(client);
-    system.spawn(coordinator, run, client_handle, worker_count);
+    system.spawn(coordinator, run, client_handle, std::move(worker_cpus));
     client->receive([&](std::string result) {
       error = std::move(result);
     });

@@ -11,6 +11,8 @@ namespace actoralign {
 namespace os {
 
 [[nodiscard]] usize processor_count() noexcept;
+[[nodiscard]] std::span<const u32> worker_cpus() noexcept;
+[[nodiscard]] bool bind_current_thread(u32 cpu) noexcept;
 
 } // namespace os
 
