@@ -302,7 +302,7 @@ def load_config(path):
         if entry["name"] in names:
             raise ValueError(f"duplicate main input name: {entry['name']}")
         names.add(entry["name"])
-        if not isinstance(entry["batch_size"], int) or entry["batch_size"] < 1:
+        if not isinstance(entry["batch_size"], int) or entry["batch_size"] < 0:
             raise ValueError(f"invalid batch size for {entry['name']}")
         if not isinstance(entry["threads"], list) or not entry["threads"]:
             raise ValueError(f"threads for {entry['name']} must be a non-empty list")

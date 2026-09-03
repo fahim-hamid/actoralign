@@ -127,9 +127,11 @@ enum class CigarKind : u8 {
 };
 
 struct CigarOp {
-  u32 length;
-  CigarKind kind;
+  u32 length : 30;
+  CigarKind kind : 2;
 };
+
+static_assert(sizeof(CigarOp) == sizeof(u32));
 
 struct CigarSequence {
   std::vector<CigarOp> ops;
@@ -189,5 +191,12 @@ void score_batch(AlignmentKernel kernel,
                  AlignmentMode mode,
                  Arena &arena,
                  std::span<AlignmentScore> output);
+
+[[nodiscard]] bool score_fits_i16(usize query_length,
+                                  usize target_length,
+                                  const ScoreScheme &scoring,
+                                  AlignmentMode mode) noexcept;
+
+[[nodiscard]] usize interseq_batch_size(bool use_i16) noexcept;
 
 } // namespace actoralign

@@ -1,4 +1,5 @@
 #include <cctype>
+#include <charconv>
 #include <iostream>
 
 #include "output/internal.h"
@@ -177,8 +178,12 @@ std::vector<AlignmentBlock> alignment_blocks(const Alignment &alignment,
 
 std::string cigar_text(std::span<const CigarOp> cigar, bool extended) {
   std::string result;
+  result.reserve(cigar.size() * 3);
   for (const CigarOp op : cigar) {
-    result += std::to_string(op.length);
+    char length[16];
+    const auto [end, error] = std::to_chars(length, length + sizeof(length), op.length);
+    AA_ASSERT(error == std::errc{}, "integer conversion failed");
+    result.append(length, end);
     switch (op.kind) {
     case CigarKind::Match:
       result.push_back(extended ? '=' : 'M');

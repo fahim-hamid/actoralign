@@ -107,7 +107,7 @@ It does not use an application configuration file.
 | `-o`, `--output` | Output path or `-` | Required |
 | `--output-format` | Output format | `auto` |
 | `--threads` | Positive worker count | Detected processor count |
-| `--max-batch-size` | Positive pair count | `16` |
+| `--max-batch-size` | `0` for automatic batching, or a positive pair count | `0` |
 | `--kernel` | Scoring kernel | `automatic` |
 | `--score-threshold` | Minimum traceback score | `0` |
 | `--match` | Match score | `2` |
@@ -185,6 +185,9 @@ Set the maximum number of pairs in one batch:
   --max-batch-size 32
 ```
 
+Use `0` to let ActorAlign select the batch size.
+This is the default.
+
 Use `automatic` for normal operation.
 Use an explicit kernel for tests and controlled measurements.
 
@@ -199,7 +202,9 @@ antidiagonal
 scalar
 ```
 
-`automatic` currently selects `interseq`.
+`automatic` selects the score width, batch size, and scoring kernel.
+It uses Interseq for dense batches.
+It uses antidiagonal scoring when SIMD lanes would be underused, the Interseq state is too large, or Interseq would not create enough parallel work.
 
 ActorAlign writes completed query groups in input order.
 Output can start before all query groups are complete.

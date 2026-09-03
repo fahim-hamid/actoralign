@@ -10,7 +10,7 @@ namespace actoralign::runtime {
 
 struct Config {
   usize threads = 1;
-  usize max_batch_size = 16;
+  usize max_batch_size = 0;
 };
 
 [[nodiscard]] std::expected<void, std::string> align_to(const SequenceStore &queries,

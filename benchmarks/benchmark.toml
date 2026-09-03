@@ -1,25 +1,25 @@
 [[main]]
 name = "human-500-5000"
 fasta = "dataset/human/human_genes_500_5000.fasta"
-batch_size = 16
+batch_size = 0
 threads = [1, 2, 4, 8, 16, 32, "max"]
 
 [[main]]
 name = "human-500-70000"
 fasta = "dataset/human/human_genes_500_70000.fasta"
-batch_size = 16
+batch_size = 0
 threads = [1, 2, 4, 8, 16, 32, "max"]
 
 [[main]]
 name = "human-10000-30000"
 fasta = "dataset/human/human_genes_10000_30000.fasta"
-batch_size = 16
+batch_size = 0
 threads = [1, 2, 4, 8, 16, 32, "max"]
 
 [[main]]
 name = "human-50000-70000"
 fasta = "dataset/human/human_genes_50000_70000.fasta"
-batch_size = 16
+batch_size = 0
 threads = [8, 16, 32, "max"]
 
 [alts]

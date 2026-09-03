@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <bit>
 #include <caf/all.hpp>
 #include <caf/log/level.hpp>
 #include <caf/logger.hpp>
@@ -36,6 +35,7 @@ struct SequencePairId {
 struct BatchInfo {
   usize pair_begin;
   usize pair_end;
+  AlignmentKernel kernel;
 };
 
 struct Batches {
@@ -59,64 +59,128 @@ struct WorkerScratch {
   CigarSequence cigar;
 };
 
+AlignmentKernel automatic_kernel(usize query_length,
+                                 std::span<const SequencePairId> pairs,
+                                 const SequenceStore &targets,
+                                 const ScoreScheme &scoring,
+                                 AlignmentMode mode) {
+  usize useful_target_bases = 0;
+  usize target_extent = 0;
+  bool use_i16 = true;
+  for (const SequencePairId pair : pairs) {
+    const usize target_length = targets.sequence(pair.target).size();
+    useful_target_bases += target_length;
+    target_extent = std::max(target_extent, target_length);
+    use_i16 &= score_fits_i16(query_length, target_length, scoring, mode);
+  }
+
+  const usize width = interseq_batch_size(use_i16);
+  const usize physical_count = align_up(pairs.size(), width);
+  const double efficiency = target_extent == 0
+                                ? 1.0
+                                : static_cast<double>(useful_target_bases) /
+                                      static_cast<double>(physical_count * target_extent);
+  const double minimum_efficiency = use_i16 ? 0.66 : 0.82;
+  const usize score_bytes = use_i16 ? sizeof(i16) : sizeof(i32);
+  const usize state_rows = scoring.gap_open == scoring.gap_extend ? 1 : 2;
+  const usize state_bytes =
+      physical_count * (target_extent + 1) * (sizeof(u8) + score_bytes * state_rows);
+  constexpr usize maximum_interseq_state = 2 * 1024 * 1024;
+  return efficiency >= minimum_efficiency && state_bytes <= maximum_interseq_state
+             ? AlignmentKernel::Interseq
+             : AlignmentKernel::Antidiagonal;
+}
+
 Batches make_batches(const SequenceStore &queries,
                      const SequenceStore &targets,
-                     usize max_batch_size) {
+                     const ScoreScheme &scoring,
+                     AlignConfig align_config,
+                     Config runtime_config) {
   AA_TIME(BatchBuild);
-  AA_ASSERT(max_batch_size != 0, "batch size must be greater than zero");
 
   Batches result;
-  const usize pair_count = queries.size() * targets.size();
+  const usize pair_count = checked_mul(queries.size(), targets.size());
   result.pairs.reserve(pair_count);
-  result.batches.reserve(pair_count / max_batch_size + (pair_count % max_batch_size != 0));
+  std::vector<SequenceId> target_order(targets.size());
+  for (usize target = 0; target < targets.size(); ++target) {
+    target_order[target] = SequenceId{static_cast<u32>(target)};
+  }
+  std::sort(target_order.begin(), target_order.end(), [&](SequenceId lhs, SequenceId rhs) {
+    const usize lhs_length = targets.sequence(lhs).size();
+    const usize rhs_length = targets.sequence(rhs).size();
+    return lhs_length != rhs_length ? lhs_length > rhs_length : lhs.value < rhs.value;
+  });
 
-  for (usize query = 0; query < queries.size(); ++query) {
-    for (usize target = 0; target < targets.size(); ++target) {
-      result.pairs.push_back(
-          {SequenceId{static_cast<u32>(query)}, SequenceId{static_cast<u32>(target)}});
+  for (usize query_index = 0; query_index < queries.size(); ++query_index) {
+    const SequenceId query{static_cast<u32>(query_index)};
+    const usize query_length = queries.sequence(query).size();
+    const usize query_begin = result.pairs.size();
+    for (const SequenceId target : target_order) {
+      result.pairs.push_back({query, target});
+    }
+
+    usize first_pair = query_begin;
+    const usize query_end = result.pairs.size();
+    while (first_pair < query_end) {
+      const usize first_target_length = targets.sequence(result.pairs[first_pair].target).size();
+      const bool use_i16 =
+          score_fits_i16(query_length, first_target_length, scoring, align_config.mode);
+      usize width = align_config.kernel == AlignmentKernel::Automatic ||
+                            align_config.kernel == AlignmentKernel::Interseq
+                        ? interseq_batch_size(use_i16)
+                        : usize{1};
+      if (runtime_config.max_batch_size != 0) {
+        width = std::min(width, runtime_config.max_batch_size);
+      }
+      usize end = std::min(query_end, first_pair + std::max<usize>(1, width));
+      while (end > first_pair + 1) {
+        const usize last_target_length = targets.sequence(result.pairs[end - 1].target).size();
+        if (score_fits_i16(query_length, last_target_length, scoring, align_config.mode) ==
+            use_i16) {
+          break;
+        }
+        --end;
+      }
+
+      AlignmentKernel kernel = align_config.kernel;
+      if (kernel == AlignmentKernel::Automatic) {
+        kernel = automatic_kernel(
+            query_length,
+            std::span<const SequencePairId>(result.pairs).subspan(first_pair, end - first_pair),
+            targets,
+            scoring,
+            align_config.mode);
+      }
+      if (kernel == AlignmentKernel::Antidiagonal &&
+          align_config.kernel == AlignmentKernel::Automatic) {
+        while (first_pair < end) {
+          result.batches.push_back({first_pair, first_pair + 1, kernel});
+          ++first_pair;
+        }
+      } else {
+        result.batches.push_back({first_pair, end, kernel});
+        first_pair = end;
+      }
     }
   }
 
-  std::sort(result.pairs.begin(), result.pairs.end(), [&](const auto &lhs, const auto &rhs) {
-    const usize lhs_query_length = queries.sequence(lhs.query).size();
-    const usize lhs_target_length = targets.sequence(lhs.target).size();
-    const usize rhs_query_length = queries.sequence(rhs.query).size();
-    const usize rhs_target_length = targets.sequence(rhs.target).size();
-    if (lhs_query_length != rhs_query_length) {
-      return lhs_query_length > rhs_query_length;
-    }
-    if (lhs.query.value != rhs.query.value) {
-      return lhs.query.value < rhs.query.value;
-    }
-    const int lhs_bucket = std::bit_width(lhs_target_length);
-    const int rhs_bucket = std::bit_width(rhs_target_length);
-    if (lhs_bucket != rhs_bucket) {
-      return lhs_bucket > rhs_bucket;
-    }
-    if (lhs_target_length != rhs_target_length) {
-      return lhs_target_length > rhs_target_length;
-    }
-    return lhs.target.value < rhs.target.value;
-  });
-
-  usize first_pair = 0;
-  while (first_pair < result.pairs.size()) {
-    const SequencePairId first = result.pairs[first_pair];
-    const int target_bucket = std::bit_width(targets.sequence(first.target).size());
-    usize bucket_end = first_pair + 1;
-    while (bucket_end < result.pairs.size()) {
-      const SequencePairId pair = result.pairs[bucket_end];
-      if (pair.query.value != first.query.value ||
-          std::bit_width(targets.sequence(pair.target).size()) != target_bucket) {
-        break;
+  const usize available_workers =
+      std::min(runtime_config.threads,
+               os::worker_cpus().empty() ? runtime_config.threads : os::worker_cpus().size());
+  if (align_config.kernel == AlignmentKernel::Automatic &&
+      result.batches.size() * 3 < available_workers * 2) {
+    std::vector<BatchInfo> parallel_batches;
+    parallel_batches.reserve(pair_count);
+    for (const BatchInfo batch : result.batches) {
+      if (batch.kernel == AlignmentKernel::Interseq) {
+        for (usize pair = batch.pair_begin; pair < batch.pair_end; ++pair) {
+          parallel_batches.push_back({pair, pair + 1, AlignmentKernel::Antidiagonal});
+        }
+      } else {
+        parallel_batches.push_back(batch);
       }
-      ++bucket_end;
     }
-    while (first_pair < bucket_end) {
-      const usize size = std::min(bucket_end - first_pair, max_batch_size);
-      result.batches.push_back({first_pair, first_pair + size});
-      first_pair += size;
-    }
+    result.batches = std::move(parallel_batches);
   }
 
   return result;
@@ -136,6 +200,8 @@ struct Run {
   output::Writer writer;
   std::vector<BatchResult> batch_results;
   std::vector<output::QueryResult> query_results;
+  std::vector<std::string> encoded_results;
+  std::vector<u8> encoded_ready;
   std::vector<BatchRange> query_batches;
   std::vector<usize> remaining_batches;
 };
@@ -174,7 +240,7 @@ void compute_batch(caf::stateful_actor<Worker> *self, usize batch_index) {
   state.scratch.scores.resize(batch_size);
   {
     AA_TIME_WORK(Kernel, batch_cells);
-    score_batch(state.run->config.kernel,
+    score_batch(batch.kernel,
                 query,
                 state.scratch.targets,
                 state.run->scoring,
@@ -250,6 +316,14 @@ caf::behavior compute_worker(caf::stateful_actor<Worker> *self,
         compute_batch(self, batch_index);
         self->mail(caf::actor_cast<caf::actor>(self), batch_index).send(state.coordinator);
       },
+      [self](i64 query) {
+        AA_TIME(ActorCompute);
+        auto &state = self->state();
+        const usize index = static_cast<usize>(query);
+        state.run->encoded_results[index] =
+            output::encode(state.run->writer, state.run->query_results[index]);
+        self->mail(caf::actor_cast<caf::actor>(self), query).send(state.coordinator);
+      },
       [self](caf::close_atom) {
         self->quit();
       },
@@ -262,7 +336,11 @@ caf::behavior output_worker(caf::event_based_actor *self,
   return {
       [self, run, coordinator](u64 query) {
         AA_TIME(ActorOutput);
-        auto written = output::write(run->writer, run->query_results[query]);
+        auto written = output::can_encode(run->writer)
+                           ? output::write(run->writer,
+                                           SequenceId{static_cast<u32>(query)},
+                                           run->encoded_results[query])
+                           : output::write(run->writer, run->query_results[query]);
         std::string error;
         if (!written) {
           error = std::move(written.error());
@@ -340,9 +418,11 @@ void dispatch(caf::event_based_actor *self, Coordinator &state) {
 }
 
 void write_ready(caf::event_based_actor *self, Coordinator &state) {
+  const bool encoded = output::can_encode(state.run->writer);
   if (!state.failed && !state.output_busy &&
       state.next_query_to_write < state.next_query_to_admit &&
-      state.run->remaining_batches[state.next_query_to_write] == 0) {
+      state.run->remaining_batches[state.next_query_to_write] == 0 &&
+      (!encoded || state.run->encoded_ready[state.next_query_to_write] != 0)) {
     state.output_busy = true;
     self->mail(static_cast<u64>(state.next_query_to_write)).send(state.writer);
   }
@@ -427,7 +507,13 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
   state.run = std::move(run);
   state.client = std::move(client);
   state.workers_alive = worker_count;
-  state.query_window = std::max<usize>(1, worker_count * 2);
+  const usize query_count = state.run->query_results.size();
+  const usize average_batches =
+      query_count == 0
+          ? 1
+          : std::max<usize>(1, ceil_div(state.run->batches.batches.size(), query_count));
+  state.query_window = std::max<usize>(1, ceil_div(worker_count * 2, average_batches) + 1);
+  state.query_window = std::min(state.query_window, query_count);
 
   const caf::actor coordinator_handle = caf::actor_cast<caf::actor>(self);
   state.writer = self->spawn<caf::detached>(output_worker, state.run, coordinator_handle);
@@ -479,7 +565,29 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
         --state.run->remaining_batches[query];
         if (state.run->remaining_batches[query] == 0) {
           assemble_query(*state.run, query);
+          if (output::can_encode(state.run->writer)) {
+            self->mail(static_cast<i64>(query)).send(compute);
+            dispatch(self, state);
+            write_ready(self, state);
+            return;
+          }
         }
+        state.idle_workers.push_back(compute);
+        dispatch(self, state);
+        write_ready(self, state);
+      },
+      [self](const caf::actor &compute, i64 query_value) {
+        AA_TIME(ActorCoordinator);
+        auto &state = self->state();
+        if (state.failed) {
+          self->mail(caf::close_atom_v).send(compute);
+          AA_ASSERT(state.workers_alive != 0, "invalid streaming worker count");
+          --state.workers_alive;
+          complete(self);
+          return;
+        }
+        const usize query = static_cast<usize>(query_value);
+        state.run->encoded_ready[query] = 1;
         state.idle_workers.push_back(compute);
         dispatch(self, state);
         write_ready(self, state);
@@ -507,6 +615,7 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
         AA_ASSERT(query == state.next_query_to_write, "writer acknowledged the wrong query");
         state.run->query_results[query] = {};
         state.run->query_results[query].query = SequenceId{static_cast<u32>(query)};
+        state.run->encoded_results[query] = std::string{};
         ++state.next_query_to_write;
         --state.admitted_queries;
         state.output_busy = false;
@@ -529,9 +638,7 @@ std::expected<void, std::string> align_to(const SequenceStore &queries,
                                           Config runtime_config,
                                           output::Writer writer) {
   AA_ASSERT(runtime_config.threads != 0, "runtime thread count must be greater than zero");
-  AA_ASSERT(runtime_config.max_batch_size != 0, "batch size must be greater than zero");
-
-  Batches batches = make_batches(queries, targets, runtime_config.max_batch_size);
+  Batches batches = make_batches(queries, targets, scoring, align_config, runtime_config);
   const usize batch_count = batches.batches.size();
   usize worker_count = std::min(runtime_config.threads, batch_count);
   const std::span<const u32> available_cpus = os::worker_cpus();
@@ -557,11 +664,16 @@ std::expected<void, std::string> align_to(const SequenceStore &queries,
       .writer = std::move(writer),
       .batch_results = std::vector<BatchResult>(batch_count),
       .query_results = std::vector<output::QueryResult>(queries.size()),
+      .encoded_results = std::vector<std::string>(queries.size()),
+      .encoded_ready = std::vector<u8>(queries.size()),
       .query_batches = std::vector<BatchRange>(queries.size()),
       .remaining_batches = std::vector<usize>(queries.size()),
   });
   for (usize query = 0; query < queries.size(); ++query) {
     run->query_results[query].query = SequenceId{static_cast<u32>(query)};
+    if (batch_count == 0 && output::can_encode(run->writer)) {
+      run->encoded_ready[query] = 1;
+    }
   }
   for (usize batch_index = 0; batch_index < run->batches.batches.size(); ++batch_index) {
     const BatchInfo info = run->batches.batches[batch_index];

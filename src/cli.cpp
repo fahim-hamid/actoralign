@@ -23,7 +23,7 @@ int main(int argc, char **argv) {
   std::string output_path;
   AlignmentKernel kernel = AlignmentKernel::Automatic;
   output::Format output_format = output::Format::Automatic;
-  usize max_batch_size = 16;
+  usize max_batch_size = 0;
   i32 score_threshold = 0;
   i32 match_score = 2;
   i32 mismatch_score = -1;
@@ -37,8 +37,9 @@ int main(int argc, char **argv) {
       ->check(CLI::ExistingFile);
   app.add_option("--query", query_fasta, "Query FASTA file")->required()->check(CLI::ExistingFile);
   app.add_option("-o,--output", output_path, "Output file, or - for standard output")->required();
-  app.add_option("--max-batch-size", max_batch_size, "Maximum pairs per batch")
-      ->check(CLI::PositiveNumber)
+  app.add_option(
+         "--max-batch-size", max_batch_size, "Maximum pairs per batch; 0 selects automatically")
+      ->check(CLI::NonNegativeNumber)
       ->capture_default_str();
   app.add_option("--threads", threads, "Compute worker threads")
       ->check(CLI::PositiveNumber)

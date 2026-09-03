@@ -13,6 +13,7 @@
 #include "align/simd-inl.h"
 
 #include "align/internal.h"
+#include "hwy/per_target.h"
 #include "instrument.h"
 
 HWY_BEFORE_NAMESPACE();
@@ -30,8 +31,8 @@ struct FillState {
   Score *insertion_current;
   Score *deletion_previous;
   Score *deletion_current;
-  u8 *query_keys;
-  u8 *target_keys;
+  const u8 *query_keys;
+  const u8 *target_keys;
   usize pitch;
   u8 *directions;
 };
@@ -138,7 +139,9 @@ HWY_NOINLINE bool fill_trace_table(SequenceView query,
                                    AlignmentMode mode,
                                    Arena &arena,
                                    TraceTable &trace,
-                                   usize requested_band) {
+                                   usize requested_band,
+                                   const u8 *query_keys,
+                                   const u8 *target_keys) {
   AA_ASSERT(endpoint.query_end <= query.size(),
             "query endpoint {} exceeds query length {}",
             endpoint.query_end,
@@ -169,10 +172,7 @@ HWY_NOINLINE bool fill_trace_table(SequenceView query,
     next_score_buffer += score_values;
     return buffer;
   };
-  const usize query_key_count = query_extent + lanes;
-  const usize target_key_count = target_extent + lanes;
-  auto byte_storage =
-      arena.allocate_span<u8>(query_key_count + target_key_count + direction_count + lanes);
+  auto directions = arena.allocate_span<u8>(direction_count + lanes);
   FillState<Score> state{
       .diagonal_minus_two = take_score_buffer(),
       .diagonal_minus_one = take_score_buffer(),
@@ -181,22 +181,14 @@ HWY_NOINLINE bool fill_trace_table(SequenceView query,
       .insertion_current = ops.linear_gap ? nullptr : take_score_buffer(),
       .deletion_previous = ops.linear_gap ? nullptr : take_score_buffer(),
       .deletion_current = ops.linear_gap ? nullptr : take_score_buffer(),
-      .query_keys = byte_storage.data(),
-      .target_keys = byte_storage.data() + query_key_count,
+      .query_keys = query_keys,
+      .target_keys = target_keys,
       .pitch = pitch,
-      .directions = byte_storage.data() + query_key_count + target_key_count,
+      .directions = directions.data(),
   };
   trace.cells = state.directions;
   trace.pitch = pitch;
 
-  std::fill_n(state.query_keys, query_key_count, kernels::kQueryPadKey);
-  std::fill_n(state.target_keys, target_key_count, kernels::kTargetPadKey);
-  for (usize index = 0; index < query_extent; ++index) {
-    state.query_keys[index] = kernels::query_key(query[endpoint.query_end - 1 - index]);
-  }
-  for (usize index = 0; index < target_extent; ++index) {
-    state.target_keys[index] = kernels::target_key(target[index]);
-  }
   std::fill_n(state.diagonal_minus_two, score_values, ops.params.neg_inf);
   std::fill_n(state.diagonal_minus_one, score_values, ops.params.neg_inf);
   std::fill_n(state.diagonal_current, score_values, ops.params.neg_inf);
@@ -488,6 +480,19 @@ template <typename Score>
   }
 
   HWY_EXPORT_T(FillTraceTable, fill_trace_table<Score>);
+  const ArenaFrame frame(arena);
+  const usize lanes = hwy::VectorBytes() / sizeof(Score);
+  auto keys = arena.allocate_span<u8>(endpoint.query_end + lanes + endpoint.target_end + lanes);
+  u8 *query_keys = keys.data();
+  u8 *target_keys = query_keys + endpoint.query_end + lanes;
+  std::fill_n(query_keys, endpoint.query_end + lanes, kernels::kQueryPadKey);
+  std::fill_n(target_keys, endpoint.target_end + lanes, kernels::kTargetPadKey);
+  for (usize index = 0; index < endpoint.query_end; ++index) {
+    query_keys[index] = kernels::query_key(query[endpoint.query_end - 1 - index]);
+  }
+  for (usize index = 0; index < endpoint.target_end; ++index) {
+    target_keys[index] = kernels::target_key(target[index]);
+  }
   const usize maximum_band = std::max<usize>(endpoint.query_end, endpoint.target_end);
   usize required_band = 0;
   if (mode == AlignmentMode::Global) {
@@ -496,7 +501,7 @@ template <typename Score>
                                  : endpoint.target_end - endpoint.query_end;
     required_band = difference;
   }
-  constexpr usize initial_band = 15;
+  constexpr usize initial_band = 63;
   usize requested_band = std::min(std::max({usize{1}, initial_band, required_band}), maximum_band);
 
   for (;;) {
@@ -506,8 +511,16 @@ template <typename Score>
     {
       AA_TIME(TracebackDp);
       AA_COUNT(TracebackAttempts, 1);
-      found = HWY_DYNAMIC_DISPATCH_T(FillTraceTable)(
-          query, target, endpoint, scoring, mode, arena, trace, requested_band);
+      found = HWY_DYNAMIC_DISPATCH_T(FillTraceTable)(query,
+                                                     target,
+                                                     endpoint,
+                                                     scoring,
+                                                     mode,
+                                                     arena,
+                                                     trace,
+                                                     requested_band,
+                                                     query_keys,
+                                                     target_keys);
     }
     if (found) {
       AA_TIME(Cigar);

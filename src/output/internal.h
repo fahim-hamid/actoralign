@@ -131,6 +131,8 @@ struct SamWriter {
 [[nodiscard]] std::expected<void, std::string> finish(ExonerateWriter &);
 
 [[nodiscard]] std::expected<PafWriter, std::string> open_paf(const Config &);
+[[nodiscard]] std::string encode_paf(const Context &, const QueryResult &);
+[[nodiscard]] std::expected<void, std::string> write(PafWriter &, std::string_view);
 [[nodiscard]] std::expected<void, std::string> write(PafWriter &,
                                                      const Context &,
                                                      const QueryResult &);

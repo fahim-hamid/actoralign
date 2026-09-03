@@ -36,7 +36,7 @@ ActorAlign aligns each FASTA file against itself.
 [[main]]
 name = "human-500-5000"
 fasta = "dataset/human/human_genes_500_5000.fasta"
-batch_size = 16
+batch_size = 0
 threads = [1, 2, 4, 8, 16, 32, "max"]
 ```
 
@@ -46,7 +46,7 @@ Use these fields in each `[[main]]` table:
 | --- | --- |
 | `name` | A unique workload name. |
 | `fasta` | A FASTA path relative to the repository root. |
-| `batch_size` | A positive integer. |
+| `batch_size` | `0` for automatic batching, or a positive maximum batch size. |
 | `threads` | A nonempty list of positive integers or `"max"`. |
 
 `"max"` uses all CPUs that are available to the container.

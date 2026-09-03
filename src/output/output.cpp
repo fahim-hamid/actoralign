@@ -23,12 +23,14 @@ std::string lower(std::string value) {
 } // namespace
 
 struct Writer::State {
-  State(Context writer_context, Implementation writer_implementation)
+  State(Context writer_context, Implementation writer_implementation, Format writer_format)
       : context(std::move(writer_context)),
-        implementation(std::move(writer_implementation)) {}
+        implementation(std::move(writer_implementation)),
+        format(writer_format) {}
 
   Context context;
   Implementation implementation;
+  Format format;
   usize next_query = 0;
   bool finished = false;
 };
@@ -85,8 +87,8 @@ std::expected<Writer, std::string> open(Config config, Context context) {
     if (!created) {
       return std::unexpected(created.error());
     }
-    return Writer(
-        std::make_unique<Writer::State>(std::move(context), Implementation(std::move(*created))));
+    return Writer(std::make_unique<Writer::State>(
+        std::move(context), Implementation(std::move(*created)), config.format));
   };
 
   switch (config.format) {
@@ -114,6 +116,16 @@ std::expected<Writer, std::string> open(Config config, Context context) {
   AA_UNREACHABLE("invalid output format");
 }
 
+bool can_encode(const Writer &writer) noexcept {
+  return writer.state_ && writer.state_->format == Format::Paf;
+}
+
+std::string encode(const Writer &writer, const QueryResult &result) {
+  AA_TIME(Output);
+  AA_ASSERT(can_encode(writer), "output format does not support independent encoding");
+  return encode_paf(writer.state_->context, result);
+}
+
 std::expected<void, std::string> write(Writer &writer, const QueryResult &result) {
   AA_TIME(Output);
   AA_ASSERT(writer.state_ && !writer.state_->finished, "output writer is closed");
@@ -127,6 +139,19 @@ std::expected<void, std::string> write(Writer &writer, const QueryResult &result
         return write(implementation, writer.state_->context, result);
       },
       writer.state_->implementation);
+  if (written) {
+    ++writer.state_->next_query;
+  }
+  return written;
+}
+
+std::expected<void, std::string> write(Writer &writer, SequenceId query, std::string_view encoded) {
+  AA_TIME(Output);
+  AA_ASSERT(writer.state_ && !writer.state_->finished, "output writer is closed");
+  AA_ASSERT(writer.state_->format == Format::Paf, "output format does not accept encoded text");
+  AA_ASSERT(query.value == writer.state_->next_query,
+            "query results must be written once in input order");
+  auto written = write(std::get<PafWriter>(writer.state_->implementation), encoded);
   if (written) {
     ++writer.state_->next_query;
   }
