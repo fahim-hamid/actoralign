@@ -192,8 +192,8 @@ void striped_kernel(SequenceView query,
     }
     std::fill(gap_state.begin(), gap_state.end(), ops.params.neg_inf);
 
-    kernels::Candidate<Score> anywhere{ops.params.origin, 0, 0};
-    kernels::Candidate<Score> query_edge{current[bottom_offset], static_cast<u32>(query.size()), 0};
+    kernels::Endpoint<Score> anywhere{ops.params.origin, 0, 0};
+    kernels::Endpoint<Score> query_edge{current[bottom_offset], static_cast<u32>(query.size()), 0};
 
     for (usize target_position = 1; target_position <= target.size(); ++target_position) {
       std::swap(previous, current);
@@ -212,7 +212,7 @@ void striped_kernel(SequenceView query,
         const Score maximum = hn::ReduceMax(ops.d, column_best);
         if (maximum >= anywhere.score) {
           const usize query_end = find_query(current.data(), segments, lanes, maximum, ops);
-          const kernels::Candidate<Score> candidate{
+          const kernels::Endpoint<Score> candidate{
               maximum, static_cast<u32>(query_end), static_cast<u32>(target_position)};
           if (kernels::better(candidate, anywhere)) {
             anywhere = candidate;
@@ -221,31 +221,31 @@ void striped_kernel(SequenceView query,
       }
 
       if (mode == AlignmentMode::SemiGlobalQueryFixed || mode == AlignmentMode::SemiGlobalOverlap) {
-        const kernels::Candidate<Score> bottom{current[bottom_offset],
-                                               static_cast<u32>(query.size()),
-                                               static_cast<u32>(target_position)};
+        const kernels::Endpoint<Score> bottom{current[bottom_offset],
+                                              static_cast<u32>(query.size()),
+                                              static_cast<u32>(target_position)};
         if (kernels::better(bottom, query_edge)) {
           query_edge = bottom;
         }
       }
     }
 
-    kernels::Candidate<Score> target_edge{
+    kernels::Endpoint<Score> target_edge{
         ops.params.target_boundary(target.size()), 0, static_cast<u32>(target.size())};
     if (mode == AlignmentMode::SemiGlobalTargetFixed || mode == AlignmentMode::SemiGlobalOverlap) {
       for (usize segment = 0; segment < segments; ++segment) {
         for (usize lane = 0; lane < lanes; ++lane) {
           const usize query_end = lane * segments + segment + 1;
-          const kernels::Candidate<Score> candidate{current[segment * lanes + lane],
-                                                    static_cast<u32>(query_end),
-                                                    static_cast<u32>(target.size())};
+          const kernels::Endpoint<Score> candidate{current[segment * lanes + lane],
+                                                   static_cast<u32>(query_end),
+                                                   static_cast<u32>(target.size())};
           if (kernels::better(candidate, target_edge)) {
             target_edge = candidate;
           }
         }
       }
     }
-    const kernels::Candidate<Score> corner{
+    const kernels::Endpoint<Score> corner{
         current[bottom_offset], static_cast<u32>(query.size()), static_cast<u32>(target.size())};
     output[target_index] = kernels::finish(ops.params, anywhere, query_edge, target_edge, corner);
   }

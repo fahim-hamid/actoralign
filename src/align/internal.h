@@ -137,15 +137,15 @@ inline constexpr u8 kProfilePadKey = 15;
 }
 
 template <typename Score>
-struct Candidate {
+struct Endpoint {
   Score score;
   u32 query_end;
   u32 target_end;
 };
 
 template <typename Score>
-[[nodiscard]] constexpr bool better(const Candidate<Score> &candidate,
-                                    const Candidate<Score> &current) noexcept {
+[[nodiscard]] constexpr bool better(const Endpoint<Score> &candidate,
+                                    const Endpoint<Score> &current) noexcept {
   if (candidate.score != current.score) {
     return candidate.score > current.score;
   }
@@ -249,11 +249,11 @@ template <typename Score>
 
 template <typename Score>
 [[nodiscard]] AlignmentScore finish(const KernelParams<Score> &params,
-                                    Candidate<Score> anywhere,
-                                    Candidate<Score> query_edge,
-                                    Candidate<Score> target_edge,
-                                    Candidate<Score> corner) {
-  Candidate<Score> selected;
+                                    Endpoint<Score> anywhere,
+                                    Endpoint<Score> query_edge,
+                                    Endpoint<Score> target_edge,
+                                    Endpoint<Score> corner) {
+  Endpoint<Score> selected;
   switch (params.mode) {
   case AlignmentMode::Local:
     selected = anywhere;

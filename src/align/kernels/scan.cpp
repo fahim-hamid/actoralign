@@ -199,10 +199,10 @@ void scan_kernel(SequenceView query,
       }
     }
 
-    kernels::Candidate<Score> anywhere{ops.params.origin, 0, 0};
-    kernels::Candidate<Score> query_edge{
+    kernels::Endpoint<Score> anywhere{ops.params.origin, 0, 0};
+    kernels::Endpoint<Score> query_edge{
         ops.params.query_boundary(query.size()), static_cast<u32>(query.size()), 0};
-    kernels::Candidate<Score> target_edge{
+    kernels::Endpoint<Score> target_edge{
         ops.params.target_boundary(target.size()), 0, static_cast<u32>(target.size())};
 
     for (usize block = 0; block < blocks; ++block) {
@@ -251,9 +251,9 @@ void scan_kernel(SequenceView query,
           const Score maximum = hn::ReduceMax(ops.d, column_best);
           if (maximum >= anywhere.score) {
             const usize local_query = find_query(state, maximum, ops);
-            const kernels::Candidate<Score> candidate{maximum,
-                                                      static_cast<u32>(query_begin + local_query),
-                                                      static_cast<u32>(target_position)};
+            const kernels::Endpoint<Score> candidate{maximum,
+                                                     static_cast<u32>(query_begin + local_query),
+                                                     static_cast<u32>(target_position)};
             if (kernels::better(candidate, anywhere)) {
               anywhere = candidate;
             }
@@ -261,7 +261,7 @@ void scan_kernel(SequenceView query,
         }
         if (block + 1 == blocks && (mode == AlignmentMode::SemiGlobalQueryFixed ||
                                     mode == AlignmentMode::SemiGlobalOverlap)) {
-          const kernels::Candidate<Score> bottom_candidate{
+          const kernels::Endpoint<Score> bottom_candidate{
               bottom, static_cast<u32>(query.size()), static_cast<u32>(target_position)};
           if (kernels::better(bottom_candidate, query_edge)) {
             query_edge = bottom_candidate;
@@ -277,9 +277,9 @@ void scan_kernel(SequenceView query,
         for (usize segment = 0; segment < segments; ++segment) {
           for (usize lane = 0; lane < lanes; ++lane) {
             const usize local = lane * segments + segment + 1;
-            const kernels::Candidate<Score> candidate{state.previous[segment * lanes + lane],
-                                                      static_cast<u32>(query_begin + local),
-                                                      static_cast<u32>(target.size())};
+            const kernels::Endpoint<Score> candidate{state.previous[segment * lanes + lane],
+                                                     static_cast<u32>(query_begin + local),
+                                                     static_cast<u32>(target.size())};
             if (kernels::better(candidate, target_edge)) {
               target_edge = candidate;
             }
@@ -291,7 +291,7 @@ void scan_kernel(SequenceView query,
     const Score corner_score = blocks > 1 ? boundary[target.size()]
                                           : state.previous[((query.size() - 1) % segments) * lanes +
                                                            (query.size() - 1) / segments];
-    const kernels::Candidate<Score> corner{
+    const kernels::Endpoint<Score> corner{
         corner_score, static_cast<u32>(query.size()), static_cast<u32>(target.size())};
     output[target_index] = kernels::finish(ops.params, anywhere, query_edge, target_edge, corner);
   }

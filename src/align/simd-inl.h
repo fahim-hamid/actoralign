@@ -12,17 +12,20 @@ namespace actoralign::HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
+template <typename T>
+using Vec = hn::Vec<hn::ScalableTag<T>>;
+
 template <typename Score>
 struct LaneOps {
   using D = hn::ScalableTag<Score>;
-  using V = hn::Vec<D>;
+  using V = Vec<Score>;
   using U = hwy::MakeUnsigned<Score>;
   using DU = hn::RebindToUnsigned<D>;
   using D8 = hn::Rebind<u8, D>;
   using V8 = hn::Vec<D8>;
   using DI8 = hn::Rebind<i8, D>;
   using VI8 = hn::Vec<DI8>;
-  using Profile = hn::Vec<hn::ScalableTag<i8>>;
+  using Profile = Vec<i8>;
 
   D d;
   D8 d8;

@@ -162,10 +162,10 @@ void antidiagonal_kernel(SequenceView query,
     state.diagonal_minus_one[0] = ops.params.target_boundary(1);
     state.diagonal_minus_one[1] = ops.params.query_boundary(1);
 
-    kernels::Candidate<Score> anywhere{ops.params.origin, 0, 0};
-    kernels::Candidate<Score> query_edge{
+    kernels::Endpoint<Score> anywhere{ops.params.origin, 0, 0};
+    kernels::Endpoint<Score> query_edge{
         ops.params.query_boundary(query.size()), static_cast<u32>(query.size()), 0};
-    kernels::Candidate<Score> target_edge{
+    kernels::Endpoint<Score> target_edge{
         ops.params.target_boundary(target.size()), 0, static_cast<u32>(target.size())};
 
     for (usize diagonal_index = 2; diagonal_index <= query.size() + target.size();
@@ -205,7 +205,7 @@ void antidiagonal_kernel(SequenceView query,
                 break;
               }
             }
-            const kernels::Candidate<Score> candidate{
+            const kernels::Endpoint<Score> candidate{
                 maximum,
                 static_cast<u32>(found_query),
                 static_cast<u32>(diagonal_index - found_query)};
@@ -218,9 +218,9 @@ void antidiagonal_kernel(SequenceView query,
       if ((mode == AlignmentMode::SemiGlobalQueryFixed ||
            mode == AlignmentMode::SemiGlobalOverlap) &&
           diagonal_index >= query.size() + 1) {
-        const kernels::Candidate<Score> candidate{state.diagonal_current[query.size()],
-                                                  static_cast<u32>(query.size()),
-                                                  static_cast<u32>(diagonal_index - query.size())};
+        const kernels::Endpoint<Score> candidate{state.diagonal_current[query.size()],
+                                                 static_cast<u32>(query.size()),
+                                                 static_cast<u32>(diagonal_index - query.size())};
         if (kernels::better(candidate, query_edge)) {
           query_edge = candidate;
         }
@@ -229,9 +229,9 @@ void antidiagonal_kernel(SequenceView query,
            mode == AlignmentMode::SemiGlobalOverlap) &&
           diagonal_index >= target.size() + 1) {
         const usize query_position = diagonal_index - target.size();
-        const kernels::Candidate<Score> candidate{state.diagonal_current[query_position],
-                                                  static_cast<u32>(query_position),
-                                                  static_cast<u32>(target.size())};
+        const kernels::Endpoint<Score> candidate{state.diagonal_current[query_position],
+                                                 static_cast<u32>(query_position),
+                                                 static_cast<u32>(target.size())};
         if (kernels::better(candidate, target_edge)) {
           target_edge = candidate;
         }
@@ -243,9 +243,9 @@ void antidiagonal_kernel(SequenceView query,
       std::swap(state.query_gap_previous, state.query_gap_current);
     }
 
-    const kernels::Candidate<Score> corner{state.diagonal_minus_one[query.size()],
-                                           static_cast<u32>(query.size()),
-                                           static_cast<u32>(target.size())};
+    const kernels::Endpoint<Score> corner{state.diagonal_minus_one[query.size()],
+                                          static_cast<u32>(query.size()),
+                                          static_cast<u32>(target.size())};
     output[target_index] = kernels::finish(ops.params, anywhere, query_edge, target_edge, corner);
   }
 }

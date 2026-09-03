@@ -32,8 +32,8 @@ void scalar(SequenceView query,
       vertical[column] = params.neg_inf;
     }
 
-    kernels::Candidate<i64> anywhere{params.origin, 0, 0};
-    kernels::Candidate<i64> target_edge{previous.back(), 0, static_cast<u32>(target.size())};
+    kernels::Endpoint<i64> anywhere{params.origin, 0, 0};
+    kernels::Endpoint<i64> target_edge{previous.back(), 0, static_cast<u32>(target.size())};
 
     for (usize query_position = 1; query_position <= query.size(); ++query_position) {
       i64 northwest = previous[0];
@@ -54,7 +54,7 @@ void scalar(SequenceView query,
         }
         current[target_position] = score;
 
-        const kernels::Candidate<i64> candidate{
+        const kernels::Endpoint<i64> candidate{
             score, static_cast<u32>(query_position), static_cast<u32>(target_position)};
         if (kernels::better(candidate, anywhere)) {
           anywhere = candidate;
@@ -63,7 +63,7 @@ void scalar(SequenceView query,
         west = score;
       }
 
-      const kernels::Candidate<i64> edge{
+      const kernels::Endpoint<i64> edge{
           current.back(), static_cast<u32>(query_position), static_cast<u32>(target.size())};
       if (kernels::better(edge, target_edge)) {
         target_edge = edge;
@@ -71,16 +71,16 @@ void scalar(SequenceView query,
       std::swap(previous, current);
     }
 
-    kernels::Candidate<i64> query_edge{previous[0], static_cast<u32>(query.size()), 0};
+    kernels::Endpoint<i64> query_edge{previous[0], static_cast<u32>(query.size()), 0};
     for (usize target_position = 1; target_position <= target.size(); ++target_position) {
-      const kernels::Candidate<i64> candidate{previous[target_position],
-                                              static_cast<u32>(query.size()),
-                                              static_cast<u32>(target_position)};
+      const kernels::Endpoint<i64> candidate{previous[target_position],
+                                             static_cast<u32>(query.size()),
+                                             static_cast<u32>(target_position)};
       if (kernels::better(candidate, query_edge)) {
         query_edge = candidate;
       }
     }
-    const kernels::Candidate<i64> corner{
+    const kernels::Endpoint<i64> corner{
         previous.back(), static_cast<u32>(query.size()), static_cast<u32>(target.size())};
     output[target_index] = kernels::finish(params, anywhere, query_edge, target_edge, corner);
   }
