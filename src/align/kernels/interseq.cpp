@@ -33,7 +33,7 @@ HWY_NOINLINE void merge_row_best([[maybe_unused]] const LaneOps<Score> &ops,
   }
 }
 
-template <typename Score, bool Local, bool TrackTargetEdge>
+template <typename Score, bool TrackTargetEdge>
 HWY_NOINLINE void interseq_block(SequenceView query,
                                  const u8 *HWY_RESTRICT targets,
                                  usize lane_stride,
@@ -65,10 +65,8 @@ HWY_NOINLINE void interseq_block(SequenceView query,
     for (usize chain = 0; chain < chains; ++chain) {
       const usize offset = chain * lanes;
       horizontal[chain] = ops.neg_inf;
-      if constexpr (Local) {
-        row_score[chain] = ops.neg_inf;
-        row_target[chain] = hn::Zero(ops.d);
-      }
+      row_score[chain] = ops.neg_inf;
+      row_target[chain] = hn::Zero(ops.d);
       northwest[chain] = hn::LoadU(ops.d, row + offset);
       hn::StoreU(boundary, ops.d, row + offset);
       west[chain] = boundary;
@@ -94,18 +92,15 @@ HWY_NOINLINE void interseq_block(SequenceView query,
           deletion = ops.gap(north, hn::LoadU(ops.d, vertical_cell + offset));
           horizontal[chain] = ops.gap(west[chain], horizontal[chain]);
         }
-        const auto score =
-            ops.template clamp<Local>(hn::Max(diagonal, hn::Max(deletion, horizontal[chain])));
+        const auto score = ops.restart(hn::Max(diagonal, hn::Max(deletion, horizontal[chain])));
         if (!ops.linear_gap) {
           hn::StoreU(deletion, ops.d, vertical_cell + offset);
         }
         hn::StoreU(score, ops.d, cell + offset);
 
-        if constexpr (Local) {
-          const auto improved = hn::Gt(score, row_score[chain]);
-          row_score[chain] = hn::IfThenElse(improved, score, row_score[chain]);
-          row_target[chain] = hn::IfThenElse(improved, target_coordinate, row_target[chain]);
-        }
+        const auto improved = hn::Gt(score, row_score[chain]);
+        row_score[chain] = hn::IfThenElse(improved, score, row_score[chain]);
+        row_target[chain] = hn::IfThenElse(improved, target_coordinate, row_target[chain]);
         northwest[chain] = north;
         west[chain] = score;
       }
@@ -116,10 +111,8 @@ HWY_NOINLINE void interseq_block(SequenceView query,
       }
     }
 
-    if constexpr (Local) {
-      merge_row_best(
-          ops, query_coordinate, row_score, row_target, best_score, best_query, best_target);
-    }
+    merge_row_best(
+        ops, query_coordinate, row_score, row_target, best_score, best_query, best_target);
 
     if constexpr (TrackTargetEdge) {
       for (usize lane = 0; lane < chains * lanes; ++lane) {
@@ -202,53 +195,38 @@ void interseq_kernel(SequenceView query,
     V best_score[chains];
     V best_query[chains];
     V best_target[chains];
-    if (local) {
-      for (usize chain = 0; chain < chains; ++chain) {
-        best_score[chain] = hn::Set(ops.d, ops.params.origin);
-        best_query[chain] = hn::Zero(ops.d);
-        best_target[chain] = hn::Zero(ops.d);
-      }
+    for (usize chain = 0; chain < chains; ++chain) {
+      best_score[chain] = hn::Set(ops.d, ops.params.origin);
+      best_query[chain] = hn::Zero(ops.d);
+      best_target[chain] = hn::Zero(ops.d);
     }
     Score *vertical_block = ops.linear_gap ? nullptr : vertical.data() + first_lane;
-    if (local) {
-      interseq_block<Score, true, false>(query,
-                                         packed.data() + first_lane,
-                                         physical_count,
-                                         extent,
-                                         row.data() + first_lane,
-                                         vertical_block,
-                                         ops,
-                                         lengths.data() + first_lane,
-                                         nullptr,
-                                         best_score,
-                                         best_query,
-                                         best_target);
-    } else if (track_target_edge) {
-      interseq_block<Score, false, true>(query,
-                                         packed.data() + first_lane,
-                                         physical_count,
-                                         extent,
-                                         row.data() + first_lane,
-                                         vertical_block,
-                                         ops,
-                                         lengths.data() + first_lane,
-                                         target_edges.data() + first_lane,
-                                         nullptr,
-                                         nullptr,
-                                         nullptr);
+    if (track_target_edge) {
+      interseq_block<Score, true>(query,
+                                  packed.data() + first_lane,
+                                  physical_count,
+                                  extent,
+                                  row.data() + first_lane,
+                                  vertical_block,
+                                  ops,
+                                  lengths.data() + first_lane,
+                                  target_edges.data() + first_lane,
+                                  best_score,
+                                  best_query,
+                                  best_target);
     } else {
-      interseq_block<Score, false, false>(query,
-                                          packed.data() + first_lane,
-                                          physical_count,
-                                          extent,
-                                          row.data() + first_lane,
-                                          vertical_block,
-                                          ops,
-                                          lengths.data() + first_lane,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr,
-                                          nullptr);
+      interseq_block<Score, false>(query,
+                                   packed.data() + first_lane,
+                                   physical_count,
+                                   extent,
+                                   row.data() + first_lane,
+                                   vertical_block,
+                                   ops,
+                                   lengths.data() + first_lane,
+                                   nullptr,
+                                   best_score,
+                                   best_query,
+                                   best_target);
     }
 
     if (local) {

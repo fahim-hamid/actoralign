@@ -17,14 +17,14 @@ HWY_BEFORE_NAMESPACE();
 namespace actoralign {
 namespace HWY_NAMESPACE {
 
-template <typename Score, bool Local>
+template <typename Score>
 HWY_INLINE void sweep_segment(usize segment,
                               usize lanes,
                               const Score *HWY_RESTRICT substitutions,
                               const Score *HWY_RESTRICT previous,
                               Score *HWY_RESTRICT current,
                               Score *HWY_RESTRICT gap_state,
-                              const LaneOps<Score> &ops,
+                              const LaneOps<Score> &HWY_RESTRICT ops,
                               typename LaneOps<Score>::V &diagonal,
                               typename LaneOps<Score>::V &insertion,
                               typename LaneOps<Score>::V &score,
@@ -34,20 +34,18 @@ HWY_INLINE void sweep_segment(usize segment,
   const auto diagonal_score = ops.add(diagonal, hn::LoadU(ops.d, substitutions + offset));
   const auto deletion = ops.gap(north, hn::LoadU(ops.d, gap_state + offset));
   hn::StoreU(deletion, ops.d, gap_state + offset);
-  score = ops.template clamp<Local>(hn::Max(diagonal_score, hn::Max(deletion, insertion)));
+  score = ops.restart(hn::Max(diagonal_score, hn::Max(deletion, insertion)));
   hn::StoreU(score, ops.d, current + offset);
-  if constexpr (Local) {
-    column_best = hn::Max(column_best, score);
-  }
+  column_best = hn::Max(column_best, score);
   insertion = ops.gap(score, insertion);
   diagonal = north;
 }
 
-template <typename Score, bool Local>
+template <typename Score>
 [[nodiscard]] HWY_INLINE bool correct_segment(usize segment,
                                               usize lanes,
                                               Score *HWY_RESTRICT current,
-                                              const LaneOps<Score> &ops,
+                                              const LaneOps<Score> &HWY_RESTRICT ops,
                                               typename LaneOps<Score>::V &insertion,
                                               typename LaneOps<Score>::V &score,
                                               typename LaneOps<Score>::V &column_best) noexcept {
@@ -57,9 +55,7 @@ template <typename Score, bool Local>
   if (!hn::AllFalse(ops.d, improved)) {
     score = hn::IfThenElse(improved, insertion, stored);
     hn::StoreU(score, ops.d, address);
-    if constexpr (Local) {
-      column_best = hn::Max(column_best, score);
-    }
+    column_best = hn::Max(column_best, score);
   } else {
     score = stored;
   }
@@ -86,7 +82,7 @@ template <typename Score>
   return best;
 }
 
-template <typename Score, bool Local>
+template <typename Score>
 [[nodiscard]] HWY_INLINE typename LaneOps<Score>::V striped_column(
     usize target_position,
     usize segments,
@@ -95,7 +91,7 @@ template <typename Score, bool Local>
     const Score *HWY_RESTRICT previous,
     Score *HWY_RESTRICT current,
     Score *HWY_RESTRICT gap_state,
-    const LaneOps<Score> &ops) noexcept {
+    const LaneOps<Score> &HWY_RESTRICT ops) noexcept {
   auto diagonal = hn::Slide1Up(ops.d, hn::LoadU(ops.d, previous + (segments - 1) * lanes));
   diagonal = hn::InsertLane(diagonal, 0, ops.params.target_boundary(target_position - 1));
   const Score top = ops.params.target_boundary(target_position);
@@ -109,17 +105,17 @@ template <typename Score, bool Local>
 
   HWY_UNROLL(8)
   for (usize segment = 0; segment < segments; ++segment) {
-    sweep_segment<Score, Local>(segment,
-                                lanes,
-                                substitutions,
-                                previous,
-                                current,
-                                gap_state,
-                                ops,
-                                diagonal,
-                                insertion,
-                                score,
-                                column_best);
+    sweep_segment<Score>(segment,
+                         lanes,
+                         substitutions,
+                         previous,
+                         current,
+                         gap_state,
+                         ops,
+                         diagonal,
+                         insertion,
+                         score,
+                         column_best);
   }
 
   for (usize pass = 1; pass < lanes; ++pass) {
@@ -127,8 +123,8 @@ template <typename Score, bool Local>
     insertion = hn::InsertLane(insertion, 0, ops.params.neg_inf);
     bool propagate = true;
     for (usize segment = 0; propagate && segment < segments; ++segment) {
-      propagate = correct_segment<Score, Local>(
-          segment, lanes, current, ops, insertion, score, column_best);
+      propagate =
+          correct_segment<Score>(segment, lanes, current, ops, insertion, score, column_best);
     }
     if (!propagate) {
       break;
@@ -147,6 +143,7 @@ void striped_kernel(SequenceView query,
   AA_ASSERT(output.size() >= targets.size(), "output span is too small");
   const ArenaFrame frame(arena);
   const LaneOps<Score> ops(scoring, mode);
+  const bool local = mode == AlignmentMode::Local;
   const usize lanes = hn::Lanes(ops.d);
   const usize segments = (query.size() + lanes - 1) / lanes;
   const usize values = segments * lanes;
@@ -202,25 +199,16 @@ void striped_kernel(SequenceView query,
       std::swap(previous, current);
       const Score *const substitutions =
           profile.data() + profile_rows[target[target_position - 1].value] * values;
-      const auto column_best = mode == AlignmentMode::Local
-                                   ? striped_column<Score, true>(target_position,
-                                                                 segments,
-                                                                 lanes,
-                                                                 substitutions,
-                                                                 previous.data(),
-                                                                 current.data(),
-                                                                 gap_state.data(),
-                                                                 ops)
-                                   : striped_column<Score, false>(target_position,
-                                                                  segments,
-                                                                  lanes,
-                                                                  substitutions,
-                                                                  previous.data(),
-                                                                  current.data(),
-                                                                  gap_state.data(),
-                                                                  ops);
+      const auto column_best = striped_column<Score>(target_position,
+                                                     segments,
+                                                     lanes,
+                                                     substitutions,
+                                                     previous.data(),
+                                                     current.data(),
+                                                     gap_state.data(),
+                                                     ops);
 
-      if (mode == AlignmentMode::Local) {
+      if (local) {
         const Score maximum = hn::ReduceMax(ops.d, column_best);
         if (maximum >= anywhere.score) {
           const usize query_end = find_query(current.data(), segments, lanes, maximum, ops);

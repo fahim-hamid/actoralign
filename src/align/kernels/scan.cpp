@@ -28,7 +28,7 @@ struct ScanState {
   std::span<Score> gap_state;
 };
 
-template <typename Score, bool Local, bool Linear>
+template <typename Score, bool Linear>
 HWY_INLINE typename LaneOps<Score>::V scan_column(
     ScanState<Score> &state,
     const u8 *HWY_RESTRICT query_keys,
@@ -37,7 +37,7 @@ HWY_INLINE typename LaneOps<Score>::V scan_column(
     usize bottom_index,
     Score *bottom_query_gap,
     typename LaneOps<Score>::Profile substitution_profile,
-    const LaneOps<Score> &ops) noexcept {
+    const LaneOps<Score> &HWY_RESTRICT ops) noexcept {
   auto diagonal = hn::Slide1Up(
       ops.d, hn::LoadU(ops.d, state.previous.data() + (state.segments - 1) * state.lanes));
   diagonal = hn::InsertLane(diagonal, 0, top_left);
@@ -57,7 +57,7 @@ HWY_INLINE typename LaneOps<Score>::V scan_column(
       target_gap = ops.gap(north, hn::LoadU(ops.d, state.gap_state.data() + offset));
       hn::StoreU(target_gap, ops.d, state.gap_state.data() + offset);
     }
-    score = ops.template clamp<Local>(hn::Max(diagonal_score, hn::Max(target_gap, query_gap)));
+    score = ops.restart(hn::Max(diagonal_score, hn::Max(target_gap, query_gap)));
     if constexpr (Linear) {
       query_gap = ops.add(score, ops.open);
     } else {
@@ -85,9 +85,7 @@ HWY_INLINE typename LaneOps<Score>::V scan_column(
     const usize offset = segment * state.lanes;
     score = hn::Max(hn::LoadU(ops.d, state.intermediate.data() + offset), carry);
     hn::StoreU(score, ops.d, state.current.data() + offset);
-    if constexpr (Local) {
-      column_best = hn::Max(column_best, score);
-    }
+    column_best = hn::Max(column_best, score);
     if constexpr (Linear) {
       carry = ops.add(score, ops.open);
     } else {
@@ -101,7 +99,7 @@ HWY_INLINE typename LaneOps<Score>::V scan_column(
   return column_best;
 }
 
-template <typename Score, bool Local>
+template <typename Score>
 HWY_INLINE typename LaneOps<Score>::V scan_column_dispatch(
     ScanState<Score> &state,
     const u8 *HWY_RESTRICT query_keys,
@@ -110,25 +108,25 @@ HWY_INLINE typename LaneOps<Score>::V scan_column_dispatch(
     usize bottom_index,
     Score *bottom_query_gap,
     typename LaneOps<Score>::Profile substitution_profile,
-    const LaneOps<Score> &ops) noexcept {
+    const LaneOps<Score> &HWY_RESTRICT ops) noexcept {
   if (ops.linear_gap) {
-    return scan_column<Score, Local, true>(state,
-                                           query_keys,
-                                           top_left,
-                                           top_query_gap,
-                                           bottom_index,
-                                           bottom_query_gap,
-                                           substitution_profile,
-                                           ops);
+    return scan_column<Score, true>(state,
+                                    query_keys,
+                                    top_left,
+                                    top_query_gap,
+                                    bottom_index,
+                                    bottom_query_gap,
+                                    substitution_profile,
+                                    ops);
   }
-  return scan_column<Score, Local, false>(state,
-                                          query_keys,
-                                          top_left,
-                                          top_query_gap,
-                                          bottom_index,
-                                          bottom_query_gap,
-                                          substitution_profile,
-                                          ops);
+  return scan_column<Score, false>(state,
+                                   query_keys,
+                                   top_left,
+                                   top_query_gap,
+                                   bottom_index,
+                                   bottom_query_gap,
+                                   substitution_profile,
+                                   ops);
 }
 
 template <typename Score>
@@ -158,6 +156,7 @@ void scan_kernel(SequenceView query,
   AA_ASSERT(output.size() >= targets.size(), "output span is too small");
   const ArenaFrame frame(arena);
   const LaneOps<Score> ops(scoring, mode);
+  const bool local = mode == AlignmentMode::Local;
   const usize lanes = hn::Lanes(ops.d);
   const usize block_rows = std::min(query.size(), kScanBlockRows);
   const usize segments = (block_rows + lanes - 1) / lanes;
@@ -234,31 +233,21 @@ void scan_kernel(SequenceView query,
                                                      static_cast<i64>(top) + ops.params.open));
         }
         const auto substitution_profile = ops.profile(profiles.data(), target[target_position - 1]);
-        const auto column_best =
-            mode == AlignmentMode::Local
-                ? scan_column_dispatch<Score, true>(state,
-                                                    packed_query.data() + block * values,
-                                                    top_left,
-                                                    top_gap,
-                                                    bottom_index,
-                                                    bottom_gap,
-                                                    substitution_profile,
-                                                    ops)
-                : scan_column_dispatch<Score, false>(state,
-                                                     packed_query.data() + block * values,
-                                                     top_left,
-                                                     top_gap,
-                                                     bottom_index,
-                                                     bottom_gap,
-                                                     substitution_profile,
-                                                     ops);
+        const auto column_best = scan_column_dispatch<Score>(state,
+                                                             packed_query.data() + block * values,
+                                                             top_left,
+                                                             top_gap,
+                                                             bottom_index,
+                                                             bottom_gap,
+                                                             substitution_profile,
+                                                             ops);
         const Score bottom = state.previous[bottom_offset];
         if (blocks > 1) {
           boundary[target_position] = bottom;
         }
         top_left = top;
 
-        if (mode == AlignmentMode::Local) {
+        if (local) {
           const Score maximum = hn::ReduceMax(ops.d, column_best);
           if (maximum >= anywhere.score) {
             const usize local_query = find_query(state, maximum, ops);

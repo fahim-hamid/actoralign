@@ -29,11 +29,11 @@ struct AntiState {
   std::span<u8> reversed_target;
 };
 
-template <typename Score, bool Local, bool Linear, bool Padded>
+template <typename Score, bool Linear, bool Padded>
 HWY_INLINE typename LaneOps<Score>::V sweep_block(usize query_position,
                                                   usize reversed_begin,
                                                   AntiState<Score> &state,
-                                                  const LaneOps<Score> &ops) noexcept {
+                                                  const LaneOps<Score> &HWY_RESTRICT ops) noexcept {
   const auto query = hn::LoadU(ops.d8, state.query_keys.data() + query_position - 1);
   const auto target = hn::LoadU(ops.d8, state.reversed_target.data() + reversed_begin);
   const auto substitution =
@@ -55,52 +55,49 @@ HWY_INLINE typename LaneOps<Score>::V sweep_block(usize query_position,
     hn::StoreU(target_gap, ops.d, state.target_gap_current.data() + query_position);
     hn::StoreU(query_gap, ops.d, state.query_gap_current.data() + query_position);
   }
-  const auto score = ops.template clamp<Local>(hn::Max(diagonal, hn::Max(query_gap, target_gap)));
+  const auto score = ops.restart(hn::Max(diagonal, hn::Max(query_gap, target_gap)));
   hn::StoreU(score, ops.d, state.diagonal_current.data() + query_position);
   return score;
 }
 
-template <typename Score, bool Local, bool Linear>
+template <typename Score, bool Linear>
 HWY_INLINE typename LaneOps<Score>::V sweep_diagonal(usize query_begin,
                                                      usize query_end,
                                                      usize diagonal_index,
                                                      usize target_size,
                                                      AntiState<Score> &state,
-                                                     const LaneOps<Score> &ops) noexcept {
+                                                     const LaneOps<Score> &HWY_RESTRICT
+                                                         ops) noexcept {
   auto diagonal_best = ops.neg_inf;
   const usize lanes = hn::Lanes(ops.d);
   usize query_position = query_begin;
   for (; query_position + lanes - 1 <= query_end; query_position += lanes) {
     const usize reversed_begin = target_size - (diagonal_index - query_position);
     const auto score =
-        sweep_block<Score, Local, Linear, false>(query_position, reversed_begin, state, ops);
-    if constexpr (Local) {
-      diagonal_best = hn::Max(diagonal_best, score);
-    }
+        sweep_block<Score, Linear, false>(query_position, reversed_begin, state, ops);
+    diagonal_best = hn::Max(diagonal_best, score);
   }
   if (query_position <= query_end) {
     const usize reversed_begin = target_size - (diagonal_index - query_position);
-    const auto score =
-        sweep_block<Score, Local, Linear, true>(query_position, reversed_begin, state, ops);
-    if constexpr (Local) {
-      diagonal_best = hn::Max(diagonal_best, score);
-    }
+    const auto score = sweep_block<Score, Linear, true>(query_position, reversed_begin, state, ops);
+    diagonal_best = hn::Max(diagonal_best, score);
   }
   return diagonal_best;
 }
 
-template <typename Score, bool Local>
+template <typename Score>
 HWY_INLINE typename LaneOps<Score>::V sweep_diagonal_dispatch(usize query_begin,
                                                               usize query_end,
                                                               usize diagonal_index,
                                                               usize target_size,
                                                               AntiState<Score> &state,
-                                                              const LaneOps<Score> &ops) noexcept {
+                                                              const LaneOps<Score> &HWY_RESTRICT
+                                                                  ops) noexcept {
   if (ops.linear_gap) {
-    return sweep_diagonal<Score, Local, true>(
+    return sweep_diagonal<Score, true>(
         query_begin, query_end, diagonal_index, target_size, state, ops);
   }
-  return sweep_diagonal<Score, Local, false>(
+  return sweep_diagonal<Score, false>(
       query_begin, query_end, diagonal_index, target_size, state, ops);
 }
 
@@ -114,6 +111,7 @@ void antidiagonal_kernel(SequenceView query,
   AA_ASSERT(output.size() >= targets.size(), "output span is too small");
   const ArenaFrame frame(arena);
   const LaneOps<Score> ops(scoring, mode);
+  const bool local = mode == AlignmentMode::Local;
   const usize lanes = hn::Lanes(ops.d);
   const usize score_values = query.size() + lanes + 1;
   usize maximum_target = 0;
@@ -182,12 +180,8 @@ void antidiagonal_kernel(SequenceView query,
       const usize query_begin =
           std::max<usize>(1, diagonal_index > target.size() ? diagonal_index - target.size() : 1);
       const usize query_end = std::min(query.size(), diagonal_index - 1);
-      const auto diagonal_best =
-          mode == AlignmentMode::Local
-              ? sweep_diagonal_dispatch<Score, true>(
-                    query_begin, query_end, diagonal_index, target.size(), state, ops)
-              : sweep_diagonal_dispatch<Score, false>(
-                    query_begin, query_end, diagonal_index, target.size(), state, ops);
+      const auto diagonal_best = sweep_diagonal_dispatch<Score>(
+          query_begin, query_end, diagonal_index, target.size(), state, ops);
       if (diagonal_index <= query.size()) {
         state.diagonal_current[diagonal_index] = ops.params.query_boundary(diagonal_index);
         if (!ops.linear_gap) {
@@ -196,7 +190,7 @@ void antidiagonal_kernel(SequenceView query,
         }
       }
 
-      if (mode == AlignmentMode::Local) {
+      if (local) {
         if (query_begin <= query_end) {
           const Score maximum = hn::ReduceMax(ops.d, diagonal_best);
           if (maximum >= anywhere.score) {

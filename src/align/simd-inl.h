@@ -29,6 +29,7 @@ struct LaneOps {
   V open;
   V extend;
   V neg_inf;
+  V restart_floor;
   bool linear_gap;
   Profile table;
   VI8 pad_score;
@@ -38,6 +39,9 @@ struct LaneOps {
         open(hn::Set(d, params.open)),
         extend(hn::Set(d, params.extend)),
         neg_inf(hn::Set(d, params.neg_inf)),
+        restart_floor(hn::Set(d,
+                              mode == AlignmentMode::Local ? params.origin
+                                                           : std::numeric_limits<Score>::lowest())),
         linear_gap(params.open == params.extend),
         table(hn::LoadDup128(hn::ScalableTag<i8>{}, params.substitutions.data())),
         pad_score(hn::Set(di8, static_cast<i8>(params.pad_score))) {}
@@ -53,10 +57,9 @@ struct LaneOps {
     return hn::Max(add(adjacent, open), add(previous, extend));
   }
 
-  template <bool Local>
-  [[nodiscard]] HWY_INLINE V clamp(V score) const noexcept {
-    if constexpr (Local && std::is_same_v<Score, i32>) {
-      return hn::Max(score, hn::Zero(d));
+  [[nodiscard]] HWY_INLINE V restart(V score) const noexcept {
+    if constexpr (std::is_same_v<Score, i32>) {
+      return hn::Max(score, restart_floor);
     }
     return score;
   }
