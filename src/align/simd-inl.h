@@ -16,6 +16,8 @@ template <typename Score>
 struct LaneOps {
   using D = hn::ScalableTag<Score>;
   using V = hn::Vec<D>;
+  using U = hwy::MakeUnsigned<Score>;
+  using DU = hn::RebindToUnsigned<D>;
   using D8 = hn::Rebind<u8, D>;
   using V8 = hn::Vec<D8>;
   using DI8 = hn::Rebind<i8, D>;

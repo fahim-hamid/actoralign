@@ -17,6 +17,42 @@ namespace actoralign {
 namespace HWY_NAMESPACE {
 
 template <typename Score>
+HWY_INLINE void merge_block_best(const LaneOps<Score> &ops,
+                                 const typename LaneOps<Score>::V *HWY_RESTRICT block_score,
+                                 const typename LaneOps<Score>::V *HWY_RESTRICT block_target,
+                                 usize query_position,
+                                 usize target_begin,
+                                 kernels::Candidate<Score> *HWY_RESTRICT anywhere) noexcept {
+  constexpr usize chains = 2;
+  using D = typename LaneOps<Score>::D;
+  using DU = typename LaneOps<Score>::DU;
+  using U = typename LaneOps<Score>::U;
+  constexpr usize max_lanes = D{}.MaxLanes();
+  const DU du;
+  HWY_ALIGN std::array<Score, chains * max_lanes> scores;
+  HWY_ALIGN std::array<U, chains * max_lanes> targets;
+  const usize lanes = hn::Lanes(ops.d);
+
+  for (usize chain = 0; chain < chains; ++chain) {
+    hn::StoreU(block_score[chain], ops.d, scores.data() + chain * max_lanes);
+    hn::StoreU(hn::BitCast(du, block_target[chain]), du, targets.data() + chain * max_lanes);
+  }
+  for (usize chain = 0; chain < chains; ++chain) {
+    for (usize lane = 0; lane < lanes; ++lane) {
+      const usize index = chain * lanes + lane;
+      const usize stored = chain * max_lanes + lane;
+      const kernels::Candidate<Score> candidate{
+          scores[stored],
+          static_cast<u32>(query_position),
+          static_cast<u32>(target_begin + static_cast<usize>(targets[stored]))};
+      if (kernels::better(candidate, anywhere[index])) {
+        anywhere[index] = candidate;
+      }
+    }
+  }
+}
+
+template <typename Score>
 HWY_NOINLINE void merge_row_best([[maybe_unused]] const LaneOps<Score> &ops,
                                  typename LaneOps<Score>::V query_coordinate,
                                  const typename LaneOps<Score>::V *HWY_RESTRICT row_score,
@@ -30,6 +66,122 @@ HWY_NOINLINE void merge_row_best([[maybe_unused]] const LaneOps<Score> &ops,
     best_score[chain] = hn::IfThenElse(improved, row_score[chain], best_score[chain]);
     best_query[chain] = hn::IfThenElse(improved, query_coordinate, best_query[chain]);
     best_target[chain] = hn::IfThenElse(improved, row_target[chain], best_target[chain]);
+  }
+}
+
+template <typename Score>
+[[nodiscard]] HWY_INLINE typename LaneOps<Score>::V interseq_cell(
+    const LaneOps<Score> &HWY_RESTRICT ops,
+    typename LaneOps<Score>::Profile substitution_profile,
+    bool linear_gap,
+    const u8 *HWY_RESTRICT target,
+    Score *HWY_RESTRICT cell,
+    Score *HWY_RESTRICT vertical_cell,
+    usize offset,
+    typename LaneOps<Score>::V &HWY_RESTRICT northwest,
+    typename LaneOps<Score>::V &HWY_RESTRICT west,
+    typename LaneOps<Score>::V &HWY_RESTRICT horizontal) noexcept {
+  const auto north = hn::LoadU(ops.d, cell + offset);
+  const auto target_vector = hn::LoadU(ops.d8, target + offset);
+  const auto diagonal =
+      ops.add(northwest, ops.profile_substitution(target_vector, substitution_profile));
+  typename LaneOps<Score>::V gap;
+  if (linear_gap) {
+    gap = ops.add(hn::Max(north, west), ops.open);
+  } else {
+    const auto deletion = ops.gap(north, hn::LoadU(ops.d, vertical_cell + offset));
+    horizontal = ops.gap(west, horizontal);
+    hn::StoreU(deletion, ops.d, vertical_cell + offset);
+    gap = hn::Max(deletion, horizontal);
+  }
+  const auto score = ops.restart(hn::Max(diagonal, gap));
+  hn::StoreU(score, ops.d, cell + offset);
+  northwest = north;
+  west = score;
+  return score;
+}
+
+template <typename Score>
+HWY_INLINE void retain_target(typename LaneOps<Score>::V score,
+                              typename LaneOps<Score>::V coordinate,
+                              typename LaneOps<Score>::V &best_score,
+                              typename LaneOps<Score>::V &best_target) noexcept {
+  const auto improved = hn::Gt(score, best_score);
+  best_score = hn::IfThenElse(improved, score, best_score);
+  best_target = hn::IfThenElse(improved, coordinate, best_target);
+}
+
+template <bool LinearGap>
+HWY_NOINLINE void interseq_block_wide(SequenceView query,
+                                      const u8 *HWY_RESTRICT targets,
+                                      usize lane_stride,
+                                      usize target_extent,
+                                      i16 *HWY_RESTRICT row,
+                                      i16 *HWY_RESTRICT vertical,
+                                      const LaneOps<i16> &HWY_RESTRICT ops,
+                                      kernels::Candidate<i16> *HWY_RESTRICT anywhere) {
+  constexpr usize chains = 2;
+  using DU = LaneOps<i16>::DU;
+  using U = LaneOps<i16>::U;
+  const DU du;
+  const usize lanes = hn::Lanes(ops.d);
+  const auto profiles = kernels::make_profiles(ops.params);
+  constexpr usize coordinate_extent = std::numeric_limits<U>::max();
+
+  for (usize query_position = 1; query_position <= query.size(); ++query_position) {
+    const auto substitution_profile = ops.profile(profiles.data(), query[query_position - 1]);
+    LaneOps<i16>::V northwest[chains];
+    LaneOps<i16>::V west[chains];
+    LaneOps<i16>::V horizontal[chains];
+    const auto boundary = hn::Set(ops.d, ops.params.query_boundary(query_position));
+    for (usize chain = 0; chain < chains; ++chain) {
+      const usize offset = chain * lanes;
+      horizontal[chain] = ops.neg_inf;
+      northwest[chain] = hn::LoadU(ops.d, row + offset);
+      hn::StoreU(boundary, ops.d, row + offset);
+      west[chain] = boundary;
+    }
+
+    const u8 *target = targets;
+    i16 *cell = row + lane_stride;
+    i16 *vertical_cell = LinearGap ? nullptr : vertical + lane_stride;
+    usize target_position = 0;
+    while (target_position < target_extent) {
+      const usize target_begin = target_position;
+      const usize target_end =
+          target_begin + std::min(target_extent - target_begin, coordinate_extent);
+      LaneOps<i16>::V block_score[chains];
+      LaneOps<i16>::V block_target[chains];
+      for (usize chain = 0; chain < chains; ++chain) {
+        block_score[chain] = ops.neg_inf;
+        block_target[chain] = hn::Zero(ops.d);
+      }
+
+      for (; target_position < target_end; ++target_position) {
+        const auto target_coordinate =
+            hn::BitCast(ops.d, hn::Set(du, static_cast<U>(target_position - target_begin + 1)));
+        for (usize chain = 0; chain < chains; ++chain) {
+          const usize offset = chain * lanes;
+          const auto score = interseq_cell(ops,
+                                           substitution_profile,
+                                           LinearGap,
+                                           target,
+                                           cell,
+                                           vertical_cell,
+                                           offset,
+                                           northwest[chain],
+                                           west[chain],
+                                           horizontal[chain]);
+          retain_target<i16>(score, target_coordinate, block_score[chain], block_target[chain]);
+        }
+        target += lane_stride;
+        cell += lane_stride;
+        if constexpr (!LinearGap) {
+          vertical_cell += lane_stride;
+        }
+      }
+      merge_block_best(ops, block_score, block_target, query_position, target_begin, anywhere);
+    }
   }
 }
 
@@ -47,8 +199,8 @@ HWY_NOINLINE void interseq_block(SequenceView query,
                                  typename LaneOps<Score>::V *HWY_RESTRICT best_query,
                                  typename LaneOps<Score>::V *HWY_RESTRICT best_target) {
   constexpr usize chains = 2;
-  using UnsignedScore = std::make_unsigned_t<Score>;
-  const hn::Rebind<UnsignedScore, typename LaneOps<Score>::D> du;
+  using U = typename LaneOps<Score>::U;
+  const typename LaneOps<Score>::DU du;
   const usize lanes = hn::Lanes(ops.d);
   const auto profiles = kernels::make_profiles(ops.params);
 
@@ -60,8 +212,7 @@ HWY_NOINLINE void interseq_block(SequenceView query,
     typename LaneOps<Score>::V row_score[chains];
     typename LaneOps<Score>::V row_target[chains];
     const auto boundary = hn::Set(ops.d, ops.params.query_boundary(query_position));
-    const auto query_coordinate =
-        hn::BitCast(ops.d, hn::Set(du, static_cast<UnsignedScore>(query_position)));
+    const auto query_coordinate = hn::BitCast(ops.d, hn::Set(du, static_cast<U>(query_position)));
     for (usize chain = 0; chain < chains; ++chain) {
       const usize offset = chain * lanes;
       horizontal[chain] = ops.neg_inf;
@@ -77,32 +228,20 @@ HWY_NOINLINE void interseq_block(SequenceView query,
     Score *vertical_cell = ops.linear_gap ? nullptr : vertical + lane_stride;
     for (usize target_position = 0; target_position < target_extent; ++target_position) {
       const auto target_coordinate =
-          hn::BitCast(ops.d, hn::Set(du, static_cast<UnsignedScore>(target_position + 1)));
+          hn::BitCast(ops.d, hn::Set(du, static_cast<U>(target_position + 1)));
       for (usize chain = 0; chain < chains; ++chain) {
         const usize offset = chain * lanes;
-        const auto north = hn::LoadU(ops.d, cell + offset);
-        const auto target_vector = hn::LoadU(ops.d8, target + offset);
-        const auto diagonal = ops.add(
-            northwest[chain], ops.profile_substitution(target_vector, substitution_profile));
-        typename LaneOps<Score>::V deletion;
-        if (ops.linear_gap) {
-          deletion = ops.add(north, ops.open);
-          horizontal[chain] = ops.add(west[chain], ops.open);
-        } else {
-          deletion = ops.gap(north, hn::LoadU(ops.d, vertical_cell + offset));
-          horizontal[chain] = ops.gap(west[chain], horizontal[chain]);
-        }
-        const auto score = ops.restart(hn::Max(diagonal, hn::Max(deletion, horizontal[chain])));
-        if (!ops.linear_gap) {
-          hn::StoreU(deletion, ops.d, vertical_cell + offset);
-        }
-        hn::StoreU(score, ops.d, cell + offset);
-
-        const auto improved = hn::Gt(score, row_score[chain]);
-        row_score[chain] = hn::IfThenElse(improved, score, row_score[chain]);
-        row_target[chain] = hn::IfThenElse(improved, target_coordinate, row_target[chain]);
-        northwest[chain] = north;
-        west[chain] = score;
+        const auto score = interseq_cell(ops,
+                                         substitution_profile,
+                                         ops.linear_gap,
+                                         target,
+                                         cell,
+                                         vertical_cell,
+                                         offset,
+                                         northwest[chain],
+                                         west[chain],
+                                         horizontal[chain]);
+        retain_target<Score>(score, target_coordinate, row_score[chain], row_target[chain]);
       }
       target += lane_stride;
       cell += lane_stride;
@@ -188,9 +327,12 @@ void interseq_kernel(SequenceView query,
     }
   }
 
+  const bool wide_coordinates =
+      local && std::is_same_v<Score, i16> &&
+      (query.size() > std::numeric_limits<u16>::max() || extent > std::numeric_limits<u16>::max());
   using V = typename LaneOps<Score>::V;
-  using UnsignedScore = std::make_unsigned_t<Score>;
-  const hn::Rebind<UnsignedScore, typename LaneOps<Score>::D> du;
+  using DU = typename LaneOps<Score>::DU;
+  const DU du;
   for (usize first_lane = 0; first_lane < physical_count; first_lane += chains * lanes) {
     V best_score[chains];
     V best_query[chains];
@@ -201,6 +343,31 @@ void interseq_kernel(SequenceView query,
       best_target[chain] = hn::Zero(ops.d);
     }
     Score *vertical_block = ops.linear_gap ? nullptr : vertical.data() + first_lane;
+    kernels::Candidate<Score> *anywhere_block = local ? anywhere.data() + first_lane : nullptr;
+    if constexpr (std::is_same_v<Score, i16>) {
+      if (wide_coordinates) {
+        if (ops.linear_gap) {
+          interseq_block_wide<true>(query,
+                                    packed.data() + first_lane,
+                                    physical_count,
+                                    extent,
+                                    row.data() + first_lane,
+                                    vertical_block,
+                                    ops,
+                                    anywhere_block);
+        } else {
+          interseq_block_wide<false>(query,
+                                     packed.data() + first_lane,
+                                     physical_count,
+                                     extent,
+                                     row.data() + first_lane,
+                                     vertical_block,
+                                     ops,
+                                     anywhere_block);
+        }
+        continue;
+      }
+    }
     if (track_target_edge) {
       interseq_block<Score, true>(query,
                                   packed.data() + first_lane,
@@ -229,7 +396,7 @@ void interseq_kernel(SequenceView query,
                                    best_target);
     }
 
-    if (local) {
+    if (local && !wide_coordinates) {
       for (usize local_lane = 0; local_lane < chains * lanes; ++local_lane) {
         const usize lane = first_lane + local_lane;
         const usize chain = local_lane / lanes;

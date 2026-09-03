@@ -16,10 +16,6 @@ bool score_fits_i16(usize query_length,
                     usize target_length,
                     const ScoreScheme &scoring,
                     AlignmentMode mode) noexcept {
-  if (query_length > std::numeric_limits<u16>::max() ||
-      target_length > std::numeric_limits<u16>::max()) {
-    return false;
-  }
   const i64 substitutions = static_cast<i64>(std::min(query_length, target_length));
   const i64 path_length = static_cast<i64>(query_length) + static_cast<i64>(target_length);
   const i64 substitution_max = std::max<i64>({0, scoring.match, scoring.mismatch});
