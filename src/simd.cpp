@@ -1,0 +1,1929 @@
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <optional>
+#include <type_traits>
+#include <vector>
+
+#include "align.h"
+
+#undef HWY_TARGET_INCLUDE
+#define HWY_TARGET_INCLUDE "simd.cpp"
+#include "hwy/foreach_target.h"
+
+#include "hwy/highway.h"
+
+#include "hwy/per_target.h"
+
+HWY_BEFORE_NAMESPACE();
+namespace actoralign {
+namespace HWY_NAMESPACE {
+
+namespace hn = hwy::HWY_NAMESPACE;
+
+// ---------------------------------------------------------------------------
+// Score model
+//
+// Local mode runs on signed scores and every other mode on unsigned ones; the sign is the
+// floor. A gap penalty is always an unsigned saturating subtraction, so a gap term never drops
+// below 0. In local mode 0 is the Smith-Waterman restart: a diagonal term that goes negative
+// loses the signed maximum against the floored gap terms, so no cell needs flooring of its
+// own. In the other modes cells are stored as `true - minimum`, where `minimum` is a lower
+// bound on every cell and on every gap opened from one, so no term ever goes negative, the
+// unsigned maximum is exact, and the full width of the type carries scores. A substitution is
+// a plain add. Only local mode can pass the type's range, because the planner admits a
+// non-local batch to a width only when its whole span fits; a local lane whose maximum passes
+// `ceiling` is redone in the wider width.
+//
+// Every kernel below is the same recurrence over a different geometry. In Gotoh's letters, H
+// is the cell, E the gap that consumes target bases (it runs along a row) and F the gap that
+// consumes query bases (it runs down a column):
+//
+//   H(i,j) = max(H(i-1,j-1) + s(i,j), E(i,j), F(i,j))
+//   E(i,j) = max(H(i,j-1) + open, E(i,j-1) + extend)
+//   F(i,j) = max(H(i-1,j) + open, F(i-1,j) + extend)
+//
+// `dp_cell` and `gap_next` are those three lines; a kernel owns only how it fetches the
+// neighbours and where it stores the results.
+
+constexpr u8 BIAS_SLOT = 15;
+constexpr u16 PAD_KEY = BIAS_SLOT | (BIAS_SLOT << 8);
+constexpr i32 SATURATED = std::numeric_limits<i32>::max();
+constexpr usize BEST_BLOCK = 16;
+constexpr usize SCAN_BLOCK_ROWS = 1024;
+constexpr usize STRIP_BYTES = 24 * 1024;
+
+// Local mode is the only mode that looks at every cell: for its endpoint and for the ceiling.
+template <typename Score>
+constexpr bool TRACKED = std::is_signed_v<Score>;
+
+// The two penalties as unsigned magnitudes. Kernels keep a local copy next to their hot loop:
+// a copy that only inlined helpers see stays in registers, where a member of the escaped `Dp`
+// would be reloaded after every store.
+template <typename Score>
+struct Gaps {
+  using VU = hn::Vec<hn::RebindToUnsigned<hn::ScalableTag<Score>>>;
+  VU open;
+  VU extend;
+};
+
+// The constants of one launch.
+template <typename Score>
+struct Dp {
+  using D = hn::ScalableTag<Score>;
+  using V = hn::Vec<D>;
+  using DU = hn::RebindToUnsigned<D>;
+  using VU = hn::Vec<DU>;
+  using DK = hn::Rebind<u16, D>;
+  using VK = hn::Vec<DK>;
+  // A table row is a 128-bit block repeated across the full vector width.
+  using DB = hn::Repartition<u8, D>;
+  using VB = hn::Vec<DB>;
+
+  Mode mode;
+  Scoring scoring;
+  Score bias;
+  Score ceiling;
+  Gaps<Score> gaps;
+  // Row = query base, column = target key, value = score + 128; column BIAS_SLOT holds 128.
+  // Row 15 (every bit set) doubles as the mask table: entry k is a match exactly when k != 0.
+  alignas(16) std::array<u8, 16 * 16> table;
+};
+
+i8 dp_substitution(Scoring scoring, u8 query_base, u8 target_base) {
+  return (query_base & target_base) != 0 ? scoring.match : scoring.mismatch;
+}
+
+template <typename Score>
+Dp<Score> dp_make(Scoring scoring, Mode mode, usize query_length, usize target_extent) {
+  using U = hwy::MakeUnsigned<Score>;
+  const i64 shorter = static_cast<i64>(std::min(query_length, target_extent));
+  const i64 longer = static_cast<i64>(std::max(query_length, target_extent));
+  const i64 minimum = static_cast<i64>(scoring.mismatch) * shorter + 2 * scoring.gap_open +
+                      static_cast<i64>(scoring.gap_extend) * longer;
+  Dp<Score> dp{
+      .mode = mode,
+      .scoring = scoring,
+      .bias = static_cast<Score>(mode == Mode::Local ? 0 : -minimum),
+      .ceiling = static_cast<Score>(std::numeric_limits<Score>::max() - scoring.match),
+      .gaps = {hn::Set(typename Dp<Score>::DU{}, static_cast<U>(-scoring.gap_open)),
+               hn::Set(typename Dp<Score>::DU{}, static_cast<U>(-scoring.gap_extend))},
+      .table = {},
+  };
+  for (usize row = 0; row < 16; ++row)
+    for (usize key = 0; key < 16; ++key) {
+      const int score = key == BIAS_SLOT ? 0 : dp_substitution(scoring, row, key);
+      dp.table[row * 16 + key] = static_cast<u8>(score + 128);
+    }
+  return dp;
+}
+
+bool mode_offers_bottom(Mode mode) {
+  return mode == Mode::QueryFixed || mode == Mode::Overlap;
+}
+
+bool mode_offers_right(Mode mode) {
+  return mode == Mode::TargetFixed || mode == Mode::Overlap;
+}
+
+// Boundaries of the DP matrix, biased: position 0 is the corner, position k the cell after k
+// bases of the query (row) or the target (column) against nothing.
+template <typename Score>
+Score dp_boundary(const Dp<Score> &dp, usize position, bool penalized) {
+  if (!penalized || position == 0)
+    return dp.bias;
+  return static_cast<Score>(static_cast<i64>(dp.bias) + dp.scoring.gap_open +
+                            static_cast<i64>(position - 1) * dp.scoring.gap_extend);
+}
+
+template <typename Score>
+Score dp_query_boundary(const Dp<Score> &dp, usize position) {
+  return dp_boundary(dp, position, dp.mode == Mode::Global || dp.mode == Mode::QueryFixed);
+}
+
+template <typename Score>
+Score dp_target_boundary(const Dp<Score> &dp, usize position) {
+  return dp_boundary(dp, position, dp.mode == Mode::Global || dp.mode == Mode::TargetFixed);
+}
+
+// ---------------------------------------------------------------------------
+// The recurrence.
+
+template <typename Score>
+HWY_INLINE typename Dp<Score>::V gap_open(const Gaps<Score> &gaps, typename Dp<Score>::V h) {
+  using D = typename Dp<Score>::D;
+  using DU = typename Dp<Score>::DU;
+  return hn::BitCast(D{}, hn::SaturatedSub(hn::BitCast(DU{}, h), gaps.open));
+}
+
+template <typename Score>
+HWY_INLINE typename Dp<Score>::V gap_extend(const Gaps<Score> &gaps, typename Dp<Score>::V gap) {
+  using D = typename Dp<Score>::D;
+  using DU = typename Dp<Score>::DU;
+  return hn::BitCast(D{}, hn::SaturatedSub(hn::BitCast(DU{}, gap), gaps.extend));
+}
+
+// A gap of arbitrary length, for the prefix pass of the scan kernel.
+template <typename Score>
+HWY_INLINE typename Dp<Score>::V gap_by(typename Dp<Score>::V h, Score magnitude) {
+  using D = typename Dp<Score>::D;
+  using DU = typename Dp<Score>::DU;
+  const auto penalty = hn::Set(DU{}, static_cast<hwy::MakeUnsigned<Score>>(magnitude));
+  return hn::BitCast(D{}, hn::SaturatedSub(hn::BitCast(DU{}, h), penalty));
+}
+
+// The gap entering the next cell: opened from this cell, or in affine scoring the better of
+// that and the gap passing through.
+template <bool Linear, typename Score>
+HWY_INLINE typename Dp<Score>::V gap_next(const Gaps<Score> &gaps,
+                                          typename Dp<Score>::V h,
+                                          typename Dp<Score>::V passing) {
+  if constexpr (Linear)
+    return gap_open(gaps, h);
+  else
+    return hn::Max(gap_open(gaps, h), gap_extend(gaps, passing));
+}
+
+template <typename V>
+HWY_INLINE V dp_cell(V diagonal, V substitution, V e, V f) {
+  return hn::Max(hn::Max(hn::Add(diagonal, substitution), e), f);
+}
+
+// The running maximum of a tracked kernel; nothing elsewhere.
+template <typename Score>
+HWY_INLINE typename Dp<Score>::V track(typename Dp<Score>::V best, typename Dp<Score>::V h) {
+  if constexpr (TRACKED<Score>)
+    return hn::Max(best, h);
+  else
+    return best;
+}
+
+// The scalar form, for the boundary cells a kernel seeds by hand.
+template <typename T>
+T gap_open(Scoring scoring, T h) {
+  return static_cast<T>(std::max<i64>(0, static_cast<i64>(h) + scoring.gap_open));
+}
+
+// ---------------------------------------------------------------------------
+// Substitution lookup for kernels whose lanes hold different bases (interseq, antidiagonal).
+// A key is a base with BIAS_SLOT in the high byte: one byte shuffle yields (score + 128, 128)
+// and the widening multiply-add by (1, -1) produces the signed score on the multiplier pipe.
+
+HWY_INLINE u16 dp_key(Base base) {
+  return static_cast<u16>(base.value | (BIAS_SLOT << 8));
+}
+
+template <typename Score>
+HWY_INLINE typename Dp<Score>::VB dp_row(const Dp<Score> &dp, u8 base) {
+  return hn::LoadDup128(typename Dp<Score>::DB{}, dp.table.data() + base * 16);
+}
+
+template <typename Score>
+HWY_INLINE typename Dp<Score>::V dp_lookup(typename Dp<Score>::VB row,
+                                           typename Dp<Score>::VK keys) {
+  using DK = typename Dp<Score>::DK;
+  const typename Dp<Score>::D d;
+  const hn::Rebind<i16, DK> d16;
+  const hn::Repartition<i8, DK> d8;
+  const hn::Repartition<u8, DK> du8;
+  const auto bytes = hn::TableLookupBytes(row, hn::BitCast(du8, keys));
+  // Built per use on purpose: a live register for it costs more than the folded load.
+  const auto pattern = hn::BitCast(d8, hn::Set(d16, static_cast<i16>(0xFF01)));
+  const auto scores = hn::SatWidenMulPairwiseAdd(d16, bytes, pattern);
+  if constexpr (sizeof(Score) == 2)
+    return hn::BitCast(d, scores);
+  else
+    return hn::BitCast(d, hn::PromoteTo(hn::RebindToSigned<decltype(d)>{}, scores));
+}
+
+// ---------------------------------------------------------------------------
+// Buffers
+//
+// A tile is a buffer of vectors addressed by (index, chain): `index` runs along the kernel's
+// geometry (a segment, a column, a row), `chain` selects one of the instances a kernel runs in
+// lockstep, one Score vector wide. Kernels read and write tiles only through `tile_at`.
+
+template <typename T>
+struct Tile {
+  T *data;
+  usize pitch;
+};
+
+template <typename T>
+Tile<T> tile_make(Arena *arena, usize indices, usize pitch) {
+  return {arena_push<T>(arena, indices * pitch), pitch};
+}
+
+template <typename Score, typename T>
+HWY_INLINE T *tile_at(Tile<T> tile, usize index, usize chain = 0) {
+  return tile.data + index * tile.pitch + chain * hn::Lanes(hn::ScalableTag<Score>{});
+}
+
+// ---------------------------------------------------------------------------
+// Endpoints
+//
+// Every mode reports the best cell of an allowed set under one tie rule: higher score, then
+// smaller query end, then smaller target end. Local allows every cell, global the corner,
+// query-fixed the last query row, target-fixed the last target column, overlap both edges.
+
+template <typename Score>
+struct Best {
+  Score score;
+  u32 query_end;
+  u32 target_end;
+};
+
+template <typename Score>
+bool best_offer(Best<Score> *best, Score score, u32 query_end, u32 target_end) {
+  const bool better =
+      score > best->score ||
+      (score == best->score && (query_end < best->query_end ||
+                                (query_end == best->query_end && target_end < best->target_end)));
+  if (better)
+    *best = {score, query_end, target_end};
+  return better;
+}
+
+template <typename Score>
+Best<Score> best_init(const Dp<Score> &dp, usize query_length, usize target_length) {
+  constexpr u32 NONE = std::numeric_limits<u32>::max();
+  Best<Score> best{std::numeric_limits<Score>::lowest(), NONE, NONE};
+  const auto rows = static_cast<u32>(query_length);
+  const auto columns = static_cast<u32>(target_length);
+  if (dp.mode == Mode::Local)
+    best = {0, 0, 0};
+  if (mode_offers_bottom(dp.mode))
+    best_offer(&best, dp_query_boundary(dp, query_length), rows, 0);
+  if (mode_offers_right(dp.mode))
+    best_offer(&best, dp_target_boundary(dp, target_length), 0, columns);
+  return best;
+}
+
+template <typename Score>
+AlignScore best_result(const Dp<Score> &dp, Best<Score> best, bool saturated) {
+  if (saturated)
+    return {best.query_end, best.target_end, SATURATED};
+  return {best.query_end,
+          best.target_end,
+          static_cast<i32>(static_cast<i64>(best.score) - static_cast<i64>(dp.bias))};
+}
+
+// Local candidates in the striped layout (striped, scan): when the column maximum can improve
+// the best or tie it with a smaller end, find its first query position in the stripe.
+template <typename Score>
+HWY_INLINE void stripe_offer(const Dp<Score> &dp,
+                             typename Dp<Score>::V column_best,
+                             const Score *stripe,
+                             usize segments,
+                             usize query_offset,
+                             u32 column,
+                             Best<Score> *best,
+                             bool *saturated) {
+  const typename Dp<Score>::D d;
+  if (hn::AllTrue(d, hn::Lt(column_best, hn::Set(d, best->score))))
+    return;
+  const usize lanes = hn::Lanes(d);
+  const Score maximum = hn::ReduceMax(d, column_best);
+  if (maximum > dp.ceiling)
+    *saturated = true;
+  const auto wanted = hn::Set(d, maximum);
+  const usize lane = hn::FindKnownFirstTrue(d, hn::Eq(column_best, wanted));
+  const usize first = query_offset + lane * segments + 1;
+  usize limit = segments;
+  if (maximum == best->score) {
+    if (first >= best->query_end)
+      return;
+    limit = std::min(segments, best->query_end - first);
+  }
+  for (usize segment = 0; segment < limit; ++segment) {
+    const auto equal = hn::Eq(hn::LoadU(d, stripe + segment * lanes), wanted);
+    if (static_cast<usize>(hn::FindFirstTrue(d, equal)) == lane) {
+      best_offer(best, maximum, static_cast<u32>(first + segment), column);
+      return;
+    }
+  }
+}
+
+usize longest(Seqs targets) {
+  usize result = 0;
+  for (const Seq target : targets)
+    result = std::max(result, target.size());
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Striped kernel (Farrar)
+//
+// Lanes hold query positions `lane * segments + segment`; one step is one target position (a
+// column) over every segment, so the stripe is the work-group and a segment the work-item. F
+// is carried in a register down the segments and settled afterwards by lazy-F passes. Two
+// targets run as chains for linear gaps so their recurrences overlap; with affine state the
+// paired working set leaves L1, so affine runs one chain.
+
+template <typename Score, bool Linear>
+struct Striped {
+  Dp<Score> dp;
+  usize rows;
+  usize lanes;
+  usize segments;
+  usize values;
+  usize bottom;
+  const Score *profile;
+  const Score *initial;
+  Score *h_prev[2];
+  Score *h_next[2];
+  Score *e_state[2];
+  Seq target[2];
+  Best<Score> best[2];
+  bool saturated[2];
+};
+
+template <typename Score, bool Linear>
+Striped<Score, Linear> striped_setup(
+    Seq query, Seqs targets, Scoring scoring, Mode mode, Arena *arena) {
+  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
+  const usize segments = (query.size() + lanes - 1) / lanes;
+  const usize values = segments * lanes;
+  // The query profile: one stripe of substitution scores per target base, so a column's
+  // substitution is a load folded into its add.
+  Score *profile = arena_push<Score>(arena, 16 * values);
+  Score *initial = arena_push<Score>(arena, values);
+  Score *buffers = arena_push<Score>(arena, 6 * values);
+  Striped<Score, Linear> s{
+      .dp = dp_make<Score>(scoring, mode, query.size(), longest(targets)),
+      .rows = query.size(),
+      .lanes = lanes,
+      .segments = segments,
+      .values = values,
+      .bottom = (query.size() - 1) % segments * lanes + (query.size() - 1) / segments,
+      .profile = profile,
+      .initial = initial,
+      .h_prev = {buffers, buffers + values},
+      .h_next = {buffers + 2 * values, buffers + 3 * values},
+      .e_state = {buffers + 4 * values, buffers + 5 * values},
+  };
+  for (usize segment = 0; segment < segments; ++segment)
+    for (usize lane = 0; lane < lanes; ++lane) {
+      const usize position = lane * segments + segment;
+      const usize offset = segment * lanes + lane;
+      const bool inside = position < query.size();
+      initial[offset] = inside ? dp_query_boundary(s.dp, position + 1) : Score{0};
+      for (usize base = 0; base < 16; ++base)
+        profile[base * values + offset] =
+            inside ? static_cast<Score>(dp_substitution(scoring, query[position].value, base))
+                   : Score{0};
+    }
+  return s;
+}
+
+template <typename Score, bool Linear>
+void striped_begin(Striped<Score, Linear> &s, usize chain, Seq target) {
+  s.target[chain] = target;
+  std::copy_n(s.initial, s.values, s.h_next[chain]);
+  if constexpr (!Linear)
+    std::fill_n(s.e_state[chain], s.values, Score{0});
+  s.best[chain] = best_init(s.dp, s.rows, target.size());
+  s.saturated[chain] = false;
+}
+
+// Lazy F (Farrar): push the in-column gap down the stripe while it still improves a cell
+// (linear) or while extending it still beats opening one from the corrected cell (affine). The
+// first segment where it cannot ends the correction; the strict affine test applied to linear
+// gaps is why parasail's striped functions and SSW return wrong linear scores.
+template <bool Linear, typename Score>
+HWY_INLINE typename Dp<Score>::V striped_lazy_f(const Gaps<Score> &gaps,
+                                                Score *h,
+                                                usize segments,
+                                                typename Dp<Score>::V f,
+                                                Score top_gap,
+                                                typename Dp<Score>::V column_best) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  const usize lanes = hn::Lanes(d);
+  for (usize pass = 1; pass < lanes; ++pass) {
+    f = hn::InsertLane(hn::Slide1Up(d, f), 0, top_gap);
+    usize segment = 0;
+    for (; segment < segments; ++segment) {
+      Score *const address = h + segment * lanes;
+      const V stored = hn::LoadU(d, address);
+      const V corrected = hn::Max(stored, f);
+      hn::StoreU(corrected, d, address);
+      column_best = track<Score>(column_best, corrected);
+      const V extended = gap_extend(gaps, f);
+      const bool done = Linear ? hn::AllTrue(d, hn::Eq(corrected, stored))
+                               : hn::AllFalse(d, hn::Gt(extended, gap_open(gaps, corrected)));
+      if (done)
+        break;
+      f = extended;
+    }
+    if (segment < segments)
+      break;
+  }
+  return column_best;
+}
+
+// One column for `Chains` targets starting at `base`: the recurrence down the segments, the
+// lazy-F correction, then the column's candidates.
+template <usize Chains, typename Score, bool Linear>
+HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize base, usize column) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  // Uniforms, copied so they stay in registers (see Gaps); lanes is a constant of the target.
+  const Gaps<Score> gaps = s.dp.gaps;
+  const usize lanes = hn::Lanes(d);
+  const usize segments = s.segments;
+  const Score top_gap = gap_open(s.dp.scoring, dp_target_boundary(s.dp, column));
+  const Score corner = dp_target_boundary(s.dp, column - 1);
+  const Score *row[Chains];
+  Score *h_prev[Chains];
+  Score *h_next[Chains];
+  Score *e_state[Chains];
+  V h_diag[Chains];
+  V f[Chains];
+  V column_best[Chains];
+  for (usize chain = 0; chain < Chains; ++chain) {
+    const usize which = base + chain;
+    std::swap(s.h_prev[which], s.h_next[which]);
+    h_prev[chain] = s.h_prev[which];
+    h_next[chain] = s.h_next[which];
+    e_state[chain] = s.e_state[which];
+    row[chain] = s.profile + s.target[which][column - 1].value * s.values;
+    const V last = hn::LoadU(d, h_prev[chain] + (segments - 1) * lanes);
+    h_diag[chain] = hn::InsertLane(hn::Slide1Up(d, last), 0, corner);
+    f[chain] = hn::InsertLane(hn::Zero(d), 0, top_gap);
+    column_best[chain] = hn::Zero(d);
+  }
+
+  HWY_UNROLL(4)
+  for (usize segment = 0; segment < segments; ++segment) {
+    const usize offset = segment * lanes;
+    for (usize chain = 0; chain < Chains; ++chain) {
+      const V h_left = hn::LoadU(d, h_prev[chain] + offset);
+      const V substitution = hn::LoadU(d, row[chain] + offset);
+      V e;
+      if constexpr (Linear) {
+        e = gap_open(gaps, h_left);
+      } else {
+        e = gap_next<Linear>(gaps, h_left, hn::LoadU(d, e_state[chain] + offset));
+        hn::StoreU(e, d, e_state[chain] + offset);
+      }
+      const V h = dp_cell(h_diag[chain], substitution, e, f[chain]);
+      hn::StoreU(h, d, h_next[chain] + offset);
+      column_best[chain] = track<Score>(column_best[chain], h);
+      f[chain] = gap_next<Linear>(gaps, h, f[chain]);
+      h_diag[chain] = h_left;
+    }
+  }
+
+  for (usize chain = 0; chain < Chains; ++chain) {
+    const usize which = base + chain;
+    column_best[chain] = striped_lazy_f<Linear>(
+        gaps, h_next[chain], segments, f[chain], top_gap, column_best[chain]);
+    if constexpr (TRACKED<Score>)
+      stripe_offer(s.dp,
+                   column_best[chain],
+                   h_next[chain],
+                   s.segments,
+                   0,
+                   static_cast<u32>(column),
+                   &s.best[which],
+                   &s.saturated[which]);
+    if (mode_offers_bottom(s.dp.mode))
+      best_offer(&s.best[which],
+                 h_next[chain][s.bottom],
+                 static_cast<u32>(s.rows),
+                 static_cast<u32>(column));
+  }
+}
+
+template <typename Score, bool Linear>
+AlignScore striped_finish(const Striped<Score, Linear> &s, usize chain) {
+  Best<Score> best = s.best[chain];
+  const auto rows = static_cast<u32>(s.rows);
+  const auto columns = static_cast<u32>(s.target[chain].size());
+  const Score *h = s.h_next[chain];
+  for (usize offset = 0; mode_offers_right(s.dp.mode) && offset < s.values; ++offset) {
+    const usize query_end = offset % s.lanes * s.segments + offset / s.lanes + 1;
+    if (query_end <= s.rows)
+      best_offer(&best, h[offset], static_cast<u32>(query_end), columns);
+  }
+  if (s.dp.mode == Mode::Global)
+    best_offer(&best, h[s.bottom], rows, columns);
+  return best_result(s.dp, best, s.saturated[chain]);
+}
+
+template <typename Score, bool Linear>
+HWY_NOINLINE void kernel_striped(Seq query,
+                                 Seqs targets,
+                                 Scoring scoring,
+                                 Mode mode,
+                                 Arena *arena,
+                                 std::span<AlignScore> output) {
+  const ArenaTemp frame(arena);
+  Striped<Score, Linear> s = striped_setup<Score, Linear>(query, targets, scoring, mode, arena);
+  constexpr usize CHAINS = Linear ? 2 : 1;
+  for (usize first = 0; first < targets.size(); first += CHAINS) {
+    const usize count = std::min(CHAINS, targets.size() - first);
+    for (usize chain = 0; chain < count; ++chain)
+      striped_begin(s, chain, targets[first + chain]);
+    const usize shorter =
+        count == 2 ? std::min(s.target[0].size(), s.target[1].size()) : s.target[0].size();
+    for (usize column = 1; column <= shorter; ++column) {
+      if (count == 2)
+        striped_column<2>(s, 0, column);
+      else
+        striped_column<1>(s, 0, column);
+    }
+    if (count == 2 && s.target[0].size() != s.target[1].size()) {
+      const usize longer = s.target[0].size() > s.target[1].size() ? 0 : 1;
+      for (usize column = shorter + 1; column <= s.target[longer].size(); ++column)
+        striped_column<1>(s, longer, column);
+    }
+    for (usize chain = 0; chain < count; ++chain)
+      output[first + chain] = striped_finish(s, chain);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scan kernel (Daily)
+//
+// The striped layout, but F is settled by a prefix maximum over the lanes instead of lazy-F
+// passes. Query rows are processed in blocks of SCAN_BLOCK_ROWS; a block's bottom row reaches
+// the next block through `boundary` (H) and `boundary_gap` (F), one entry per column.
+
+template <typename Score, bool Linear>
+struct Scan {
+  Dp<Score> dp;
+  Seq query;
+  usize lanes;
+  usize values;
+  usize blocks;
+  i64 step;
+  const Score *profile;
+  Score *h_prev;
+  Score *h_next;
+  Score *h_pass;
+  Score *e_state;
+  Score *boundary;
+  Score *boundary_gap;
+  Seq target;
+  Best<Score> best;
+  bool saturated;
+  usize block;
+  usize query_begin;
+  usize query_rows;
+  usize segments;
+  usize bottom_segment;
+  usize bottom_lane;
+  usize bottom;
+  Score top_left;
+};
+
+template <typename Score, bool Linear>
+Scan<Score, Linear> scan_setup(Seq query, Seqs targets, Scoring scoring, Mode mode, Arena *arena) {
+  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
+  const usize values = ((std::min(query.size(), SCAN_BLOCK_ROWS) + lanes - 1) / lanes) * lanes;
+  const usize blocks = (query.size() + SCAN_BLOCK_ROWS - 1) / SCAN_BLOCK_ROWS;
+  const usize extent = longest(targets);
+  // The query profile, one stripe per target base and block (see kernel_striped).
+  Score *profile = arena_push<Score>(arena, 16 * blocks * values);
+  std::fill_n(profile, 16 * blocks * values, Score{0});
+  for (usize block = 0; block < blocks; ++block) {
+    const usize begin = block * SCAN_BLOCK_ROWS;
+    const usize block_rows = std::min(SCAN_BLOCK_ROWS, query.size() - begin);
+    const usize segments = (block_rows + lanes - 1) / lanes;
+    for (usize segment = 0; segment < segments; ++segment)
+      for (usize lane = 0; lane < lanes; ++lane) {
+        const usize local = lane * segments + segment;
+        if (local < block_rows)
+          for (usize base = 0; base < 16; ++base)
+            profile[(base * blocks + block) * values + segment * lanes + lane] =
+                static_cast<Score>(dp_substitution(scoring, query[begin + local].value, base));
+      }
+  }
+  return Scan<Score, Linear>{
+      .dp = dp_make<Score>(scoring, mode, query.size(), extent),
+      .query = query,
+      .lanes = lanes,
+      .values = values,
+      .blocks = blocks,
+      // The penalty per cell a gap pays while it crosses a whole lane.
+      .step = -std::max(scoring.gap_open, scoring.gap_extend),
+      .profile = profile,
+      .h_prev = arena_push<Score>(arena, values),
+      .h_next = arena_push<Score>(arena, values),
+      .h_pass = arena_push<Score>(arena, values),
+      .e_state = Linear ? nullptr : arena_push<Score>(arena, values),
+      .boundary = arena_push<Score>(arena, extent + 1),
+      .boundary_gap = arena_push<Score>(arena, extent + 1),
+  };
+}
+
+template <typename Score, bool Linear>
+void scan_target_begin(Scan<Score, Linear> &s, Seq target) {
+  s.target = target;
+  for (usize position = 0; position <= target.size(); ++position) {
+    s.boundary[position] = dp_target_boundary(s.dp, position);
+    s.boundary_gap[position] = gap_open(s.dp.scoring, s.boundary[position]);
+  }
+  s.best = best_init(s.dp, s.query.size(), target.size());
+  s.saturated = false;
+}
+
+template <typename Score, bool Linear>
+void scan_block_begin(Scan<Score, Linear> &s, usize block) {
+  s.block = block;
+  s.query_begin = block * SCAN_BLOCK_ROWS;
+  s.query_rows = std::min(SCAN_BLOCK_ROWS, s.query.size() - s.query_begin);
+  s.segments = (s.query_rows + s.lanes - 1) / s.lanes;
+  s.bottom_segment = (s.query_rows - 1) % s.segments;
+  s.bottom_lane = (s.query_rows - 1) / s.segments;
+  s.bottom = s.bottom_segment * s.lanes + s.bottom_lane;
+  s.top_left = s.boundary[0];
+  std::fill_n(s.h_prev, s.values, Score{0});
+  if constexpr (!Linear)
+    std::fill_n(s.e_state, s.values, Score{0});
+  for (usize segment = 0; segment < s.segments; ++segment)
+    for (usize lane = 0; lane < s.lanes; ++lane) {
+      const usize local = lane * s.segments + segment;
+      if (local < s.query_rows)
+        s.h_prev[segment * s.lanes + lane] = dp_query_boundary(s.dp, s.query_begin + local + 1);
+    }
+}
+
+// The F leaving each lane's last segment enters the next lane's first segment; a prefix maximum
+// over the lanes settles every lane at once. Returns the F entering each lane.
+template <typename Score>
+HWY_INLINE typename Dp<Score>::V scan_prefix(typename Dp<Score>::V endpoints,
+                                             usize segments,
+                                             i64 step) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  const usize lanes = hn::Lanes(d);
+  const i64 highest = std::numeric_limits<Score>::max();
+  for (usize distance = 1; distance < lanes; distance *= 2) {
+    const auto penalty =
+        static_cast<Score>(std::min(step * static_cast<i64>(segments * distance), highest));
+    V shifted = gap_by<Score>(hn::SlideUpLanes(d, endpoints, distance), penalty);
+    shifted = hn::IfThenElse(hn::FirstN(d, distance), hn::Zero(d), shifted);
+    endpoints = hn::Max(endpoints, shifted);
+  }
+  return hn::InsertLane(hn::Slide1Up(d, endpoints), 0, Score{0});
+}
+
+// Settles segments `begin .. end` with the F carried in; `f` and `column_best` continue.
+template <bool Linear, typename Score>
+HWY_INLINE void scan_apply(const Gaps<Score> &gaps,
+                           const Score *h_pass,
+                           Score *h_next,
+                           usize lanes,
+                           usize begin,
+                           usize end,
+                           typename Dp<Score>::V *f,
+                           typename Dp<Score>::V *column_best) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  for (usize segment = begin; segment < end; ++segment) {
+    const usize offset = segment * lanes;
+    const V h = hn::Max(hn::LoadU(d, h_pass + offset), *f);
+    hn::StoreU(h, d, h_next + offset);
+    *column_best = track<Score>(*column_best, h);
+    *f = gap_next<Linear>(gaps, h, *f);
+  }
+}
+
+// One column of the block: the recurrence with the F each lane can see on its own, the prefix
+// over the lanes, then the settled cells and the column's candidates.
+template <typename Score, bool Linear>
+HWY_INLINE void scan_column(Scan<Score, Linear> &s, usize column) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  // Uniforms, copied so they stay in registers (see Gaps); lanes is a constant of the target.
+  const Gaps<Score> gaps = s.dp.gaps;
+  const usize lanes = hn::Lanes(d);
+  const usize segments = s.segments;
+  const Score *const h_prev = s.h_prev;
+  Score *const h_next = s.h_next;
+  Score *const h_pass = s.h_pass;
+  Score *const e_state = s.e_state;
+  const Score top = s.boundary[column];
+  const Score *row = s.profile + (s.target[column - 1].value * s.blocks + s.block) * s.values;
+  const V last = hn::LoadU(d, h_prev + (segments - 1) * lanes);
+  V h_diag = hn::InsertLane(hn::Slide1Up(d, last), 0, s.top_left);
+  V f = hn::InsertLane(hn::Zero(d), 0, s.boundary_gap[column]);
+
+  for (usize segment = 0; segment < segments; ++segment) {
+    const usize offset = segment * lanes;
+    const V h_left = hn::LoadU(d, h_prev + offset);
+    const V substitution = hn::LoadU(d, row + offset);
+    V e;
+    if constexpr (Linear) {
+      e = gap_open(gaps, h_left);
+    } else {
+      e = gap_next<Linear>(gaps, h_left, hn::LoadU(d, e_state + offset));
+      hn::StoreU(e, d, e_state + offset);
+    }
+    const V h = dp_cell(h_diag, substitution, e, f);
+    hn::StoreU(h, d, h_pass + offset);
+    f = gap_next<Linear>(gaps, h, f);
+    h_diag = h_left;
+  }
+
+  f = scan_prefix<Score>(f, segments, s.step);
+  V column_best = hn::Zero(d);
+  scan_apply<Linear>(gaps, h_pass, h_next, lanes, 0, s.bottom_segment + 1, &f, &column_best);
+  s.boundary_gap[column] = hn::ExtractLane(f, s.bottom_lane);
+  scan_apply<Linear>(gaps, h_pass, h_next, lanes, s.bottom_segment + 1, segments, &f, &column_best);
+  std::swap(s.h_prev, s.h_next);
+  s.boundary[column] = s.h_prev[s.bottom];
+  s.top_left = top;
+
+  if constexpr (TRACKED<Score>)
+    stripe_offer(s.dp,
+                 column_best,
+                 s.h_prev,
+                 s.segments,
+                 s.query_begin,
+                 static_cast<u32>(column),
+                 &s.best,
+                 &s.saturated);
+  if (s.block + 1 == s.blocks && mode_offers_bottom(s.dp.mode))
+    best_offer(
+        &s.best, s.h_prev[s.bottom], static_cast<u32>(s.query.size()), static_cast<u32>(column));
+}
+
+template <typename Score, bool Linear>
+void scan_block_end(Scan<Score, Linear> &s) {
+  s.boundary[0] = dp_query_boundary(s.dp, s.query_begin + s.query_rows);
+  const auto columns = static_cast<u32>(s.target.size());
+  for (usize offset = 0; mode_offers_right(s.dp.mode) && offset < s.segments * s.lanes; ++offset) {
+    const usize local = offset % s.lanes * s.segments + offset / s.lanes + 1;
+    if (local <= s.query_rows)
+      best_offer(&s.best, s.h_prev[offset], static_cast<u32>(s.query_begin + local), columns);
+  }
+}
+
+template <typename Score, bool Linear>
+AlignScore scan_finish(Scan<Score, Linear> &s) {
+  if (s.dp.mode == Mode::Global)
+    best_offer(&s.best,
+               s.boundary[s.target.size()],
+               static_cast<u32>(s.query.size()),
+               static_cast<u32>(s.target.size()));
+  return best_result(s.dp, s.best, s.saturated);
+}
+
+template <typename Score, bool Linear>
+HWY_NOINLINE void kernel_scan(Seq query,
+                              Seqs targets,
+                              Scoring scoring,
+                              Mode mode,
+                              Arena *arena,
+                              std::span<AlignScore> output) {
+  const ArenaTemp frame(arena);
+  Scan<Score, Linear> s = scan_setup<Score, Linear>(query, targets, scoring, mode, arena);
+  for (usize index = 0; index < targets.size(); ++index) {
+    scan_target_begin(s, targets[index]);
+    for (usize block = 0; block < s.blocks; ++block) {
+      scan_block_begin(s, block);
+      for (usize column = 1; column <= s.target.size(); ++column)
+        scan_column(s, column);
+      scan_block_end(s);
+    }
+    output[index] = scan_finish(s);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Antidiagonal kernel
+//
+// Lanes hold consecutive query positions of one antidiagonal, so a block's three neighbours are
+// the previous two antidiagonals at the same and the preceding position. Blocks run from the
+// last to the first because `h_next` aliases `h_prev2` and the block below reads the cell this
+// block overwrites. Buffers carry one block of padding in front so the loads one lane back never
+// address below them; `slot` maps a query position to its element.
+
+template <typename Score, bool Linear>
+struct Antidiagonal {
+  Dp<Score> dp;
+  Seq query;
+  usize lanes;
+  usize elements;
+  Score *h_a;
+  Score *h_b;
+  Score *e_state;
+  Score *f_state;
+  u16 *query_keys;
+  u16 *target_keys;
+  typename Dp<Score>::VB masks;
+  Seq target;
+  Score *h_prev2;
+  Score *h_prev1;
+  Best<Score> best;
+  bool saturated;
+};
+
+template <typename Score, bool Linear>
+Antidiagonal<Score, Linear> antidiagonal_setup(
+    Seq query, Seqs targets, Scoring scoring, Mode mode, Arena *arena) {
+  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
+  const usize blocks = (query.size() + 2 + lanes - 1) / lanes + 1;
+  const usize elements = (blocks + 1) * lanes;
+  const usize extent = longest(targets);
+  const auto scores = [&] {
+    const usize bytes = align_up(elements * sizeof(Score), 4096) + 1024;
+    return static_cast<Score *>(arena_push_bytes(arena, bytes));
+  };
+  Antidiagonal<Score, Linear> s{
+      .dp = dp_make<Score>(scoring, mode, query.size(), extent),
+      .query = query,
+      .lanes = lanes,
+      .elements = elements,
+      .h_a = scores(),
+      .h_b = scores(),
+      .e_state = Linear ? nullptr : scores(),
+      .f_state = Linear ? nullptr : scores(),
+      .query_keys = arena_push<u16>(arena, elements + lanes) + lanes + 1,
+      .target_keys = arena_push<u16>(arena, extent + 2 * lanes) + lanes,
+  };
+  s.masks = dp_row(s.dp, 15);
+  std::fill_n(s.query_keys - lanes - 1, elements + lanes, dp_key(Base{0}));
+  for (usize index = 0; index < query.size(); ++index)
+    s.query_keys[index] = dp_key(query[index]);
+  return s;
+}
+
+template <typename Score, bool Linear>
+void antidiagonal_target_begin(Antidiagonal<Score, Linear> &s, Seq target) {
+  s.target = target;
+  // The target is keyed in reverse so a block's query and target keys both load forwards.
+  std::fill_n(s.target_keys - s.lanes, target.size() + 2 * s.lanes, dp_key(Base{0}));
+  for (usize index = 0; index < target.size(); ++index)
+    s.target_keys[index] = dp_key(target[target.size() - 1 - index]);
+  std::fill_n(s.h_a, s.elements, Score{0});
+  std::fill_n(s.h_b, s.elements, Score{0});
+  if constexpr (!Linear) {
+    std::fill_n(s.e_state, s.elements, Score{0});
+    std::fill_n(s.f_state, s.elements, Score{0});
+  }
+  s.h_prev2 = s.h_a;
+  s.h_prev1 = s.h_b;
+  s.h_prev2[s.lanes + 0] = s.dp.bias;
+  s.h_prev1[s.lanes + 0] = dp_target_boundary(s.dp, 1);
+  s.h_prev1[s.lanes + 1] = dp_query_boundary(s.dp, 1);
+  s.best = best_init(s.dp, s.query.size(), target.size());
+  s.saturated = false;
+}
+
+// What one antidiagonal's blocks read and write: the uniforms of the step, copied so they stay
+// in registers (see Gaps).
+template <typename Score>
+struct AntidiagonalStep {
+  Gaps<Score> gaps;
+  typename Dp<Score>::VB masks;
+  usize index;
+  const u16 *query_keys;
+  const u16 *target_keys;
+  const Score *h_prev2;
+  const Score *h_prev1;
+  Score *h_next;
+  Score *e_state;
+  Score *f_state;
+};
+
+// One block of the antidiagonal: the lanes at query positions `position ..`.
+template <bool Linear, typename Score>
+HWY_INLINE typename Dp<Score>::V antidiagonal_block(const AntidiagonalStep<Score> &a,
+                                                    usize position) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  const typename Dp<Score>::DK dk;
+  const usize slot = position + hn::Lanes(d);
+  const auto q = hn::LoadU(dk, a.query_keys + position - 1);
+  const auto t = hn::LoadU(dk, a.target_keys + position - a.index);
+  const V substitution = dp_lookup<Score>(a.masks, hn::And(q, t));
+  const V h_left = hn::Load(d, a.h_prev1 + slot);
+  const V h_up = hn::LoadU(d, a.h_prev1 + slot - 1);
+  const V h_diag = hn::LoadU(d, a.h_prev2 + slot - 1);
+  V e;
+  V f;
+  if constexpr (Linear) {
+    e = gap_open(a.gaps, h_left);
+    f = gap_open(a.gaps, h_up);
+  } else {
+    e = gap_next<Linear>(a.gaps, h_left, hn::Load(d, a.e_state + slot));
+    f = gap_next<Linear>(a.gaps, h_up, hn::LoadU(d, a.f_state + slot - 1));
+    hn::Store(e, d, a.e_state + slot);
+    hn::Store(f, d, a.f_state + slot);
+  }
+  const V h = dp_cell(h_diag, substitution, e, f);
+  hn::Store(h, d, a.h_next + slot);
+  return h;
+}
+
+// Local candidates: the diagonal's maximum rose or tied, so find its first query position.
+template <typename Score, bool Linear>
+void antidiagonal_offer(Antidiagonal<Score, Linear> &s,
+                        typename Dp<Score>::V diagonal_best,
+                        const Score *h_next,
+                        usize index,
+                        usize query_begin,
+                        usize query_end) {
+  const typename Dp<Score>::D d;
+  if (hn::AllTrue(d, hn::Lt(diagonal_best, hn::Set(d, s.best.score))))
+    return;
+  const Score maximum = hn::ReduceMax(d, diagonal_best);
+  if (maximum > s.dp.ceiling)
+    s.saturated = true;
+  const auto tie_limit = std::min(static_cast<isize>(query_end), isize{s.best.query_end} - 1);
+  const isize limit = maximum > s.best.score    ? static_cast<isize>(query_end)
+                      : maximum == s.best.score ? tie_limit
+                                                : isize{-1};
+  const auto wanted = hn::Set(d, maximum);
+  const usize lanes = hn::Lanes(d);
+  for (isize position = static_cast<isize>(query_begin); position <= limit; position += lanes) {
+    const usize slot = static_cast<usize>(position) + lanes;
+    const intptr_t lane = hn::FindFirstTrue(d, hn::Eq(hn::LoadU(d, h_next + slot), wanted));
+    if (lane < 0)
+      continue;
+    const auto found = static_cast<usize>(position + lane);
+    if (static_cast<isize>(found) <= limit)
+      best_offer(&s.best, maximum, static_cast<u32>(found), static_cast<u32>(index - found));
+    break;
+  }
+}
+
+// One antidiagonal: its blocks from the last to the first, the two boundary cells, then the
+// diagonal's candidates.
+template <typename Score, bool Linear>
+HWY_INLINE void antidiagonal_step(Antidiagonal<Score, Linear> &s, usize index) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  // lanes is a constant of the target; through `s` it would cost a division per diagonal.
+  const usize lanes = hn::Lanes(d);
+  const usize rows = s.query.size();
+  const usize columns = s.target.size();
+  const usize query_begin = index > columns ? index - columns : 1;
+  const usize query_end = std::min(rows, index - 1);
+  const usize first_block = query_begin / lanes;
+  const usize last_block = query_end / lanes;
+  Score *const h_next = s.h_prev2;
+  // The target is keyed in reverse, so a block's target keys start `columns - index` further in.
+  const AntidiagonalStep<Score> a{
+      .gaps = s.dp.gaps,
+      .masks = s.masks,
+      .index = index,
+      .query_keys = s.query_keys,
+      .target_keys = s.target_keys + columns,
+      .h_prev2 = s.h_prev2,
+      .h_prev1 = s.h_prev1,
+      .h_next = h_next,
+      .e_state = s.e_state,
+      .f_state = s.f_state,
+  };
+
+  // Only the two edge blocks hold lanes outside the diagonal, so only they take the mask.
+  const auto masked = [&](usize block, V h) HWY_ATTR {
+    const usize position = block * lanes;
+    const usize skip = query_begin > position ? query_begin - position : 0;
+    const auto valid = hn::AndNot(hn::FirstN(d, skip), hn::FirstN(d, query_end + 1 - position));
+    return hn::IfThenElse(valid, h, hn::Zero(d));
+  };
+  V diagonal_best = antidiagonal_block<Linear>(a, last_block * lanes);
+  if constexpr (TRACKED<Score>)
+    diagonal_best = masked(last_block, diagonal_best);
+  for (usize block = last_block; block-- > first_block + 1;) {
+    const V h = antidiagonal_block<Linear>(a, block * lanes);
+    diagonal_best = track<Score>(diagonal_best, h);
+  }
+  if (first_block != last_block) {
+    const V h = antidiagonal_block<Linear>(a, first_block * lanes);
+    if constexpr (TRACKED<Score>)
+      diagonal_best = hn::Max(diagonal_best, masked(first_block, h));
+  }
+  if (index <= columns) {
+    h_next[lanes + 0] = dp_target_boundary(s.dp, index);
+    if constexpr (!Linear)
+      s.e_state[lanes + 0] = s.f_state[lanes + 0] = Score{0};
+  }
+  if (index <= rows) {
+    h_next[lanes + index] = dp_query_boundary(s.dp, index);
+    if constexpr (!Linear)
+      s.e_state[lanes + index] = s.f_state[lanes + index] = Score{0};
+  }
+
+  if constexpr (TRACKED<Score>)
+    antidiagonal_offer(s, diagonal_best, h_next, index, query_begin, query_end);
+  if (mode_offers_bottom(s.dp.mode) && index > rows)
+    best_offer(
+        &s.best, h_next[lanes + rows], static_cast<u32>(rows), static_cast<u32>(index - rows));
+  if (mode_offers_right(s.dp.mode) && index > columns) {
+    const usize position = index - columns;
+    best_offer(
+        &s.best, h_next[lanes + position], static_cast<u32>(position), static_cast<u32>(columns));
+  }
+  s.h_prev2 = s.h_prev1;
+  s.h_prev1 = h_next;
+}
+
+template <typename Score, bool Linear>
+AlignScore antidiagonal_finish(Antidiagonal<Score, Linear> &s) {
+  if (s.dp.mode == Mode::Global)
+    best_offer(&s.best,
+               s.h_prev1[s.lanes + s.query.size()],
+               static_cast<u32>(s.query.size()),
+               static_cast<u32>(s.target.size()));
+  return best_result(s.dp, s.best, s.saturated);
+}
+
+template <typename Score, bool Linear>
+HWY_NOINLINE void kernel_antidiagonal(Seq query,
+                                      Seqs targets,
+                                      Scoring scoring,
+                                      Mode mode,
+                                      Arena *arena,
+                                      std::span<AlignScore> output) {
+  const ArenaTemp frame(arena);
+  Antidiagonal<Score, Linear> s =
+      antidiagonal_setup<Score, Linear>(query, targets, scoring, mode, arena);
+  for (usize index = 0; index < targets.size(); ++index) {
+    antidiagonal_target_begin(s, targets[index]);
+    for (usize diagonal = 2; diagonal <= query.size() + s.target.size(); ++diagonal)
+      antidiagonal_step(s, diagonal);
+    output[index] = antidiagonal_finish(s);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Intersequence kernel
+//
+// Lanes hold targets, so the recurrence has no in-vector dependency; one step is one query row
+// across a strip of columns. Strips are sized to keep the per-strip working set in L1, and
+// `Chains` vectors of targets run per column so two recurrences are in flight. E is carried in a
+// register along the row, F lives in the strip (`f_state`), and the strip's left edge is kept
+// per row (`h_edge`, `e_edge`) so the next strip can continue from it.
+
+template <typename Score, usize Chains>
+constexpr usize INTERSEQ_LANES = Chains * hn::MaxLanes(typename Dp<Score>::D{});
+
+// Local endpoints for the intersequence layout. The running maximum per lane is compared to
+// the committed one once per row; a lane that rose is searched for the first cell holding it,
+// starting at the block of BEST_BLOCK columns that last raised it.
+template <typename Score, usize Chains>
+struct Tracker {
+  typename Dp<Score>::V running[Chains];
+  typename Dp<Score>::V committed_running[Chains];
+  typename Dp<Score>::V low[Chains];
+  Score committed[INTERSEQ_LANES<Score, Chains>];
+  bool saturated[INTERSEQ_LANES<Score, Chains>];
+};
+
+template <typename Score, bool Linear, usize Chains>
+struct Interseq {
+  Dp<Score> dp;
+  Seq query;
+  Seqs targets;
+  usize lanes;
+  usize total;
+  usize rows;
+  usize extent;
+  usize second_extent;
+  usize strip;
+  Tile<u16> keys;
+  Tile<Score> h_up;
+  Tile<Score> f_state;
+  Tile<Score> h_edge;
+  Tile<Score> e_edge;
+  Best<Score> best[INTERSEQ_LANES<Score, Chains>];
+  Tracker<Score, Chains> tracker;
+  usize begin;
+  usize width;
+  usize edge_lanes[INTERSEQ_LANES<Score, Chains>];
+  usize edge_count;
+  typename Dp<Score>::V h_diag[Chains];
+};
+
+template <typename Score, bool Linear, usize Chains>
+Interseq<Score, Linear, Chains> interseq_setup(
+    Seq query, Seqs targets, Scoring scoring, Mode mode, Arena *arena) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  const usize lanes = hn::Lanes(d);
+  const usize total = Chains * lanes;
+  const usize rows = query.size();
+  const usize extent = longest(targets);
+  const usize strip = std::min(extent, STRIP_BYTES / (total * sizeof(Score) * (Linear ? 2 : 3)));
+  Interseq<Score, Linear, Chains> s{
+      .dp = dp_make<Score>(scoring, mode, rows, extent),
+      .query = query,
+      .targets = targets,
+      .lanes = lanes,
+      .total = total,
+      .rows = rows,
+      .extent = extent,
+      .second_extent = Chains == 2 && targets.size() > lanes ? longest(targets.subspan(lanes)) : 0,
+      .strip = strip,
+      .keys = tile_make<u16>(arena, extent, total),
+      .h_up = tile_make<Score>(arena, strip, total),
+      .f_state = tile_make<Score>(arena, Linear ? 0 : strip, total),
+      .h_edge = tile_make<Score>(arena, rows + 1, total),
+      .e_edge = tile_make<Score>(arena, Linear ? 0 : rows + 1, total),
+  };
+  const Gaps<Score> gaps = s.dp.gaps;
+  std::fill_n(s.keys.data, extent * total, PAD_KEY);
+  for (usize lane = 0; lane < targets.size(); ++lane)
+    for (usize column = 0; column < targets[lane].size(); ++column)
+      tile_at<Score>(s.keys, column)[lane] = dp_key(targets[lane][column]);
+  for (usize row = 0; row <= rows; ++row)
+    for (usize chain = 0; chain < Chains; ++chain) {
+      const V boundary = hn::Set(d, dp_query_boundary(s.dp, row));
+      hn::StoreU(boundary, d, tile_at<Score>(s.h_edge, row, chain));
+      if constexpr (!Linear)
+        hn::StoreU(gap_open(gaps, boundary), d, tile_at<Score>(s.e_edge, row, chain));
+    }
+  for (usize lane = 0; lane < targets.size(); ++lane)
+    s.best[lane] = best_init(s.dp, rows, targets[lane].size());
+  for (usize chain = 0; chain < Chains; ++chain) {
+    s.tracker.running[chain] = hn::Zero(d);
+    s.tracker.committed_running[chain] = hn::Zero(d);
+    s.tracker.low[chain] = hn::Zero(d);
+  }
+  return s;
+}
+
+template <typename Score, bool Linear, usize Chains>
+void interseq_strip_begin(Interseq<Score, Linear, Chains> &s, usize begin) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  const Gaps<Score> gaps = s.dp.gaps;
+  s.begin = begin;
+  s.width = std::min(s.strip, s.extent - begin);
+  for (usize column = 0; column < s.width; ++column)
+    for (usize chain = 0; chain < Chains; ++chain) {
+      const V boundary = hn::Set(d, dp_target_boundary(s.dp, begin + column + 1));
+      hn::StoreU(boundary, d, tile_at<Score>(s.h_up, column, chain));
+      if constexpr (!Linear)
+        hn::StoreU(gap_open(gaps, boundary), d, tile_at<Score>(s.f_state, column, chain));
+    }
+  s.edge_count = 0;
+  for (usize lane = 0; mode_offers_right(s.dp.mode) && lane < s.targets.size(); ++lane) {
+    const usize length = s.targets[lane].size();
+    if (length > begin && length <= begin + s.width)
+      s.edge_lanes[s.edge_count++] = lane;
+  }
+  // A later strip may hold a tie at a smaller row; letting scores equal to the committed
+  // maximum count as improvements once per strip keeps the tie rule.
+  for (usize chain = 0; chain < Chains; ++chain) {
+    s.tracker.committed_running[chain] =
+        hn::Sub(s.tracker.committed_running[chain], hn::Set(d, Score{1}));
+    s.tracker.running[chain] = s.tracker.committed_running[chain];
+    s.h_diag[chain] = hn::Set(d, dp_target_boundary(s.dp, begin));
+  }
+}
+
+// Commits the lanes whose running maximum rose in this row.
+template <usize Active, typename Score, bool Linear, usize Chains>
+void interseq_commit(Interseq<Score, Linear, Chains> &s, usize row) {
+  const typename Dp<Score>::D d;
+  Tracker<Score, Chains> &tracker = s.tracker;
+  HWY_ALIGN Score scores[INTERSEQ_LANES<Score, Chains>];
+  HWY_ALIGN Score offsets[INTERSEQ_LANES<Score, Chains>];
+  for (usize chain = 0; chain < Active; ++chain) {
+    if (hn::AllFalse(d, hn::Gt(tracker.running[chain], tracker.committed_running[chain])))
+      continue;
+    hn::Store(tracker.running[chain], d, scores + chain * s.lanes);
+    hn::Store(tracker.low[chain], d, offsets + chain * s.lanes);
+    const usize last = std::min(s.targets.size(), (chain + 1) * s.lanes);
+    for (usize lane = chain * s.lanes; lane < last; ++lane) {
+      if (scores[lane] < tracker.committed[lane])
+        continue;
+      if (scores[lane] > s.dp.ceiling)
+        tracker.saturated[lane] = true;
+      if (scores[lane] == tracker.committed[lane] && row >= s.best[lane].query_end)
+        continue;
+      usize column = static_cast<usize>(offsets[lane]);
+      while (tile_at<Score>(s.h_up, column)[lane] != scores[lane])
+        ++column;
+      tracker.committed[lane] = scores[lane];
+      best_offer(&s.best[lane],
+                 scores[lane],
+                 static_cast<u32>(row),
+                 static_cast<u32>(s.begin + column + 1));
+    }
+    tracker.committed_running[chain] = tracker.running[chain];
+  }
+}
+
+// One query row across the strip for `Active` chains: the recurrence along the columns, then
+// the row's candidates. The second chain stops once its longest target is behind the strip.
+template <usize Active, typename Score, bool Linear, usize Chains>
+HWY_INLINE void interseq_row(Interseq<Score, Linear, Chains> &s, usize row) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  const typename Dp<Score>::DK dk;
+  // Uniforms, copied so they stay in registers (see Gaps).
+  const Gaps<Score> gaps = s.dp.gaps;
+  const usize begin = s.begin;
+  const usize width = s.width;
+  const Tile<u16> keys = s.keys;
+  const Tile<Score> h_up_tile = s.h_up;
+  const Tile<Score> f_state = s.f_state;
+  const auto profile = dp_row(s.dp, s.query[row - 1].value);
+  V h_edge[Active];
+  V e[Active];
+  V h[Active];
+  V h_diag[Active];
+  V running[Active];
+  V snapshot[Active];
+  V low[Active];
+  for (usize chain = 0; chain < Active; ++chain) {
+    h_edge[chain] = hn::LoadU(d, tile_at<Score>(s.h_edge, row, chain));
+    e[chain] =
+        Linear ? gap_open(gaps, h_edge[chain]) : hn::LoadU(d, tile_at<Score>(s.e_edge, row, chain));
+    h[chain] = h_edge[chain];
+    h_diag[chain] = s.h_diag[chain];
+    running[chain] = s.tracker.running[chain];
+    snapshot[chain] = running[chain];
+    low[chain] = s.tracker.low[chain];
+  }
+
+  const usize block_step = TRACKED<Score> ? BEST_BLOCK : width;
+  for (usize block = 0; block < width; block += block_step) {
+    const usize block_end = std::min(width, block + block_step);
+    HWY_UNROLL(2)
+    for (usize column = block; column < block_end; ++column) {
+      for (usize chain = 0; chain < Active; ++chain) {
+        const auto key = hn::LoadU(dk, tile_at<Score>(keys, begin + column, chain));
+        const V substitution = dp_lookup<Score>(profile, key);
+        const V h_up = hn::LoadU(d, tile_at<Score>(h_up_tile, column, chain));
+        const V f =
+            Linear ? gap_open(gaps, h_up) : hn::LoadU(d, tile_at<Score>(f_state, column, chain));
+        h[chain] = dp_cell(h_diag[chain], substitution, e[chain], f);
+        e[chain] = gap_next<Linear>(gaps, h[chain], e[chain]);
+        if constexpr (!Linear)
+          hn::StoreU(
+              gap_next<Linear>(gaps, h[chain], f), d, tile_at<Score>(f_state, column, chain));
+        hn::StoreU(h[chain], d, tile_at<Score>(h_up_tile, column, chain));
+        running[chain] = track<Score>(running[chain], h[chain]);
+        h_diag[chain] = h_up;
+      }
+    }
+    // One compare per block remembers which block last raised each lane's maximum, so the
+    // commit below searches BEST_BLOCK columns instead of the whole strip.
+    if constexpr (TRACKED<Score>)
+      for (usize chain = 0; chain < Active; ++chain) {
+        const auto improved = hn::Gt(running[chain], snapshot[chain]);
+        low[chain] = hn::IfThenElse(improved, hn::Set(d, static_cast<Score>(block)), low[chain]);
+        snapshot[chain] = running[chain];
+      }
+  }
+
+  for (usize chain = 0; chain < Active; ++chain) {
+    hn::StoreU(h[chain], d, tile_at<Score>(s.h_edge, row, chain));
+    if constexpr (!Linear)
+      hn::StoreU(e[chain], d, tile_at<Score>(s.e_edge, row, chain));
+    s.h_diag[chain] = h_edge[chain];
+    s.tracker.running[chain] = running[chain];
+    s.tracker.low[chain] = low[chain];
+  }
+  if constexpr (TRACKED<Score>)
+    interseq_commit<Active>(s, row);
+  for (usize index = 0; index < s.edge_count; ++index) {
+    const usize lane = s.edge_lanes[index];
+    const usize length = s.targets[lane].size();
+    best_offer(&s.best[lane],
+               tile_at<Score>(s.h_up, length - s.begin - 1)[lane],
+               static_cast<u32>(row),
+               static_cast<u32>(length));
+  }
+}
+
+template <typename Score, bool Linear, usize Chains>
+void interseq_strip_end(Interseq<Score, Linear, Chains> &s) {
+  const bool bottom = mode_offers_bottom(s.dp.mode);
+  if (!bottom && s.dp.mode != Mode::Global)
+    return;
+  for (usize lane = 0; lane < s.targets.size(); ++lane) {
+    const usize length = s.targets[lane].size();
+    const usize last = std::min(length, s.begin + s.width);
+    for (usize column = s.begin + 1; column <= last; ++column)
+      if (bottom || column == length)
+        best_offer(&s.best[lane],
+                   tile_at<Score>(s.h_up, column - s.begin - 1)[lane],
+                   static_cast<u32>(s.rows),
+                   static_cast<u32>(column));
+  }
+}
+
+template <typename Score, bool Linear, usize Chains>
+HWY_NOINLINE void kernel_interseq(Seq query,
+                                  Seqs targets,
+                                  Scoring scoring,
+                                  Mode mode,
+                                  Arena *arena,
+                                  std::span<AlignScore> output) {
+  const ArenaTemp frame(arena);
+  Interseq<Score, Linear, Chains> s =
+      interseq_setup<Score, Linear, Chains>(query, targets, scoring, mode, arena);
+  for (usize begin = 0; begin < s.extent; begin += s.strip) {
+    interseq_strip_begin(s, begin);
+    if (Chains == 2 && begin < s.second_extent)
+      for (usize row = 1; row <= s.rows; ++row)
+        interseq_row<Chains>(s, row);
+    else
+      for (usize row = 1; row <= s.rows; ++row)
+        interseq_row<1>(s, row);
+    interseq_strip_end(s);
+  }
+  for (usize lane = 0; lane < targets.size(); ++lane)
+    output[lane] = best_result(s.dp, s.best[lane], s.tracker.saturated[lane]);
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+
+template <typename Score, bool Linear>
+void run_kernel(Kernel kernel,
+                Seq query,
+                Seqs targets,
+                Scoring scoring,
+                Mode mode,
+                Arena *arena,
+                std::span<AlignScore> output) {
+  switch (kernel) {
+  case Kernel::Striped:
+    return kernel_striped<Score, Linear>(query, targets, scoring, mode, arena, output);
+  case Kernel::Scan:
+    return kernel_scan<Score, Linear>(query, targets, scoring, mode, arena, output);
+  case Kernel::Antidiagonal:
+    return kernel_antidiagonal<Score, Linear>(query, targets, scoring, mode, arena, output);
+  case Kernel::Interseq: {
+    const usize lanes = hn::Lanes(hn::ScalableTag<Score>{});
+    for (usize first = 0; first < targets.size(); first += 2 * lanes) {
+      const usize count = std::min(2 * lanes, targets.size() - first);
+      const Seqs group = targets.subspan(first, count);
+      const std::span<AlignScore> result = output.subspan(first, count);
+      if (count > lanes)
+        kernel_interseq<Score, Linear, 2>(query, group, scoring, mode, arena, result);
+      else
+        kernel_interseq<Score, Linear, 1>(query, group, scoring, mode, arena, result);
+    }
+    return;
+  }
+  case Kernel::Automatic:
+    break;
+  }
+  fatal("kernel not resolved before dispatch");
+}
+
+template <typename Score>
+void run_width(Kernel kernel,
+               Seq query,
+               Seqs targets,
+               Scoring scoring,
+               Mode mode,
+               Arena *arena,
+               std::span<AlignScore> output) {
+  if (scoring.gap_open == scoring.gap_extend)
+    run_kernel<Score, true>(kernel, query, targets, scoring, mode, arena, output);
+  else
+    run_kernel<Score, false>(kernel, query, targets, scoring, mode, arena, output);
+}
+
+// Local mode floors at zero through the sign (see the score model); the other modes take the
+// unsigned type of the same width.
+void simd_score(Kernel kernel,
+                bool narrow,
+                Seq query,
+                Seqs targets,
+                Scoring scoring,
+                Mode mode,
+                Arena *arena,
+                std::span<AlignScore> output) {
+  const bool local = mode == Mode::Local;
+  if (narrow && local)
+    return run_width<i16>(kernel, query, targets, scoring, mode, arena, output);
+  if (narrow)
+    return run_width<u16>(kernel, query, targets, scoring, mode, arena, output);
+  if (local)
+    return run_width<i32>(kernel, query, targets, scoring, mode, arena, output);
+  return run_width<u32>(kernel, query, targets, scoring, mode, arena, output);
+}
+
+// ---------------------------------------------------------------------------
+// Trace fill: a banded antidiagonal fill backwards from the endpoint that records directions.
+// The band edge needs a value no path can come from, so this fill keeps plain signed scores
+// with an explicit minus infinity instead of the biased model above.
+
+template <typename Score>
+struct Trace {
+  using D = hn::ScalableTag<Score>;
+  using V = hn::Vec<D>;
+  using D8 = hn::Rebind<u8, D>;
+  using V8 = hn::Vec<D8>;
+  using DI8 = hn::Rebind<i8, D>;
+
+  D d;
+  D8 d8;
+  Scoring scoring;
+  Score neg_inf;
+  V open;
+  V extend;
+  hn::Vec<hn::ScalableTag<i8>> table;
+
+  Score boundary(usize position) const {
+    if (position == 0)
+      return Score{0};
+    return static_cast<Score>(scoring.gap_open +
+                              static_cast<i64>(position - 1) * scoring.gap_extend);
+  }
+
+  HWY_INLINE V substitution(V8 query, V8 target) const {
+    const auto scores = hn::BitCast(DI8{}, hn::TableLookupBytes(table, hn::And(query, target)));
+    return hn::PromoteTo(d, scores);
+  }
+};
+
+template <typename Score>
+Trace<Score> trace_make(Scoring scoring) {
+  // Minus infinity sits far enough above the type minimum that the few adds applied to it
+  // never wrap.
+  const Score neg_inf = std::is_same_v<Score, i16>
+                            ? static_cast<Score>(std::numeric_limits<Score>::lowest() + 1024)
+                            : static_cast<Score>(-(i32{1} << 30));
+  alignas(16) i8 substitutions[16];
+  std::fill_n(substitutions, 16, scoring.match);
+  substitutions[0] = scoring.mismatch;
+  return Trace<Score>{.d = {},
+                      .d8 = {},
+                      .scoring = scoring,
+                      .neg_inf = neg_inf,
+                      .open = hn::Set(typename Trace<Score>::D{}, scoring.gap_open),
+                      .extend = hn::Set(typename Trace<Score>::D{}, scoring.gap_extend),
+                      .table = hn::LoadDup128(hn::ScalableTag<i8>{}, substitutions)};
+}
+
+struct Range {
+  usize begin;
+  usize end;
+};
+
+template <typename Score>
+struct FillState {
+  Score *diagonal_minus_two;
+  Score *diagonal_minus_one;
+  Score *diagonal_current;
+  Score *insertion_previous;
+  Score *insertion_current;
+  Score *deletion_previous;
+  Score *deletion_current;
+  const u8 *query_keys;
+  const u8 *target_keys;
+  usize pitch;
+  u8 *directions;
+};
+
+HWY_INLINE isize band_origin(usize diagonal, usize band) {
+  if (diagonal > band)
+    return static_cast<isize>((diagonal - band + 1) / 2);
+  return -static_cast<isize>((band - diagonal) / 2);
+}
+
+template <typename Score, bool Linear>
+HWY_INLINE void fill_block(usize position,
+                           usize target_key_begin,
+                           usize direction_begin,
+                           FillState<Score> &state,
+                           const Trace<Score> &ops) {
+  using V = typename Trace<Score>::V;
+  const auto query = hn::LoadU(ops.d8, state.query_keys + position - 1);
+  const auto target = hn::LoadU(ops.d8, state.target_keys + target_key_begin);
+  const V diagonal = hn::Add(hn::LoadU(ops.d, state.diagonal_minus_two + position - 1),
+                             ops.substitution(query, target));
+  const V insertion_open =
+      hn::Add(hn::LoadU(ops.d, state.diagonal_minus_one + position - 1), ops.open);
+  const V deletion_open = hn::Add(hn::LoadU(ops.d, state.diagonal_minus_one + position), ops.open);
+  V insertion = insertion_open;
+  V deletion = deletion_open;
+  auto insertion_extends = hn::MaskFalse(ops.d);
+  auto deletion_extends = hn::MaskFalse(ops.d);
+  if constexpr (!Linear) {
+    const V insertion_extend =
+        hn::Add(hn::LoadU(ops.d, state.insertion_previous + position - 1), ops.extend);
+    const V deletion_extend =
+        hn::Add(hn::LoadU(ops.d, state.deletion_previous + position), ops.extend);
+    insertion_extends = hn::Gt(insertion_extend, insertion_open);
+    deletion_extends = hn::Gt(deletion_extend, deletion_open);
+    insertion = hn::IfThenElse(insertion_extends, insertion_extend, insertion_open);
+    deletion = hn::IfThenElse(deletion_extends, deletion_extend, deletion_open);
+    hn::StoreU(insertion, ops.d, state.insertion_current + position);
+    hn::StoreU(deletion, ops.d, state.deletion_current + position);
+  }
+
+  const auto insertion_wins = hn::Gt(insertion, diagonal);
+  V score = hn::IfThenElse(insertion_wins, insertion, diagonal);
+  const auto deletion_wins = hn::Gt(deletion, score);
+  score = hn::IfThenElse(deletion_wins, deletion, score);
+  V direction = hn::Set(ops.d, static_cast<Score>(TRACE_DIAGONAL));
+  direction = hn::IfThenElse(
+      insertion_wins, hn::Set(ops.d, static_cast<Score>(TRACE_INSERTION)), direction);
+  direction =
+      hn::IfThenElse(deletion_wins, hn::Set(ops.d, static_cast<Score>(TRACE_DELETION)), direction);
+  direction =
+      hn::Or(direction,
+             hn::IfThenElseZero(insertion_extends,
+                                hn::Set(ops.d, static_cast<Score>(TRACE_INSERTION_EXTENDS))));
+  direction =
+      hn::Or(direction,
+             hn::IfThenElseZero(deletion_extends,
+                                hn::Set(ops.d, static_cast<Score>(TRACE_DELETION_EXTENDS))));
+  hn::StoreU(score, ops.d, state.diagonal_current + position);
+  hn::StoreU(hn::DemoteTo(ops.d8, direction), ops.d8, state.directions + direction_begin);
+}
+
+template <typename Score, bool Linear>
+HWY_INLINE void fill_diagonal(Range interior,
+                              usize diagonal,
+                              usize target_extent,
+                              FillState<Score> &state,
+                              const Trace<Score> &ops) {
+  const usize lanes = hn::Lanes(ops.d);
+  const isize origin = band_origin(diagonal, state.pitch - 1);
+  usize direction =
+      diagonal * state.pitch + static_cast<usize>(static_cast<isize>(interior.begin) - origin);
+  for (usize position = interior.begin; position <= interior.end;
+       position += lanes, direction += lanes)
+    fill_block<Score, Linear>(
+        position, target_extent - (diagonal - position), direction, state, ops);
+}
+
+bool eligible_start(Mode mode, usize query, usize target, usize query_extent, usize target_extent) {
+  switch (mode) {
+  case Mode::Local:
+    return true;
+  case Mode::Global:
+    return query == query_extent && target == target_extent;
+  case Mode::Overlap:
+    return query == query_extent || target == target_extent;
+  case Mode::QueryFixed:
+    return query == query_extent;
+  case Mode::TargetFixed:
+    return target == target_extent;
+  }
+  return false;
+}
+
+template <typename Score>
+HWY_INLINE std::optional<usize> find_start(Mode mode,
+                                           usize query_extent,
+                                           usize target_extent,
+                                           usize diagonal,
+                                           Range active,
+                                           const Score *scores,
+                                           Score wanted,
+                                           const Trace<Score> &ops) {
+  constexpr usize NONE = std::numeric_limits<usize>::max();
+  if (mode == Mode::Local) {
+    const auto target = hn::Set(ops.d, wanted);
+    for (usize position = active.begin; position <= active.end; position += hn::Lanes(ops.d)) {
+      const intptr_t lane =
+          hn::FindFirstTrue(ops.d, hn::Eq(hn::LoadU(ops.d, scores + position), target));
+      if (lane >= 0 && position + static_cast<usize>(lane) <= active.end)
+        return position + static_cast<usize>(lane);
+    }
+    return std::nullopt;
+  }
+  const usize edges[] = {query_extent, diagonal >= target_extent ? diagonal - target_extent : NONE};
+  usize found = NONE;
+  for (const usize position : edges) {
+    const bool inside = position >= active.begin && position <= active.end;
+    if (inside && scores[position] == wanted &&
+        eligible_start(mode, position, diagonal - position, query_extent, target_extent))
+      found = std::min(found, position);
+  }
+  return found == NONE ? std::nullopt : std::optional(found);
+}
+
+template <typename Score>
+HWY_NOINLINE bool fill_trace_table(AlignScore endpoint,
+                                   Scoring scoring,
+                                   Mode mode,
+                                   Arena *arena,
+                                   usize pitch,
+                                   const u8 *query_keys,
+                                   const u8 *target_keys,
+                                   TraceTable &table) {
+  const usize query_extent = endpoint.query_end;
+  const usize target_extent = endpoint.target_end;
+  const usize diagonal_count = query_extent + target_extent + 1;
+  const usize band = pitch - 1;
+  const Trace<Score> ops = trace_make<Score>(scoring);
+  const usize lanes = hn::Lanes(ops.d);
+  const bool linear = scoring.gap_open == scoring.gap_extend;
+  const usize score_values = query_extent + lanes + 1;
+  const auto wanted = static_cast<Score>(endpoint.score);
+
+  auto scores = arena_push_span<Score>(arena, (linear ? 3 : 7) * score_values);
+  std::ranges::fill(scores, ops.neg_inf);
+  Score *next_buffer = scores.data();
+  const auto take_buffer = [&] {
+    Score *buffer = next_buffer;
+    next_buffer += score_values;
+    return buffer;
+  };
+  auto directions = arena_push_span<u8>(arena, diagonal_count * pitch + lanes);
+  FillState<Score> state{
+      .diagonal_minus_two = take_buffer(),
+      .diagonal_minus_one = take_buffer(),
+      .diagonal_current = take_buffer(),
+      .insertion_previous = linear ? nullptr : take_buffer(),
+      .insertion_current = linear ? nullptr : take_buffer(),
+      .deletion_previous = linear ? nullptr : take_buffer(),
+      .deletion_current = linear ? nullptr : take_buffer(),
+      .query_keys = query_keys,
+      .target_keys = target_keys,
+      .pitch = pitch,
+      .directions = directions.data(),
+  };
+  const auto set_cell = [&](usize position, Score score) {
+    state.diagonal_current[position] = score;
+    if (!linear) {
+      state.insertion_current[position] = ops.neg_inf;
+      state.deletion_current[position] = ops.neg_inf;
+    }
+  };
+
+  for (usize diagonal = 0; diagonal < diagonal_count; ++diagonal) {
+    const usize band_begin = diagonal > band ? (diagonal - band + 1) / 2 : 0;
+    const usize band_end = (diagonal + band) / 2;
+    const Range active{
+        std::max(diagonal > target_extent ? diagonal - target_extent : usize{0}, band_begin),
+        std::min({query_extent, diagonal, band_end})};
+    const Range interior{std::max<usize>(active.begin, 1),
+                         diagonal == 0 ? 0 : std::min(active.end, diagonal - 1)};
+    if (interior.begin <= interior.end) {
+      if (linear)
+        fill_diagonal<Score, true>(interior, diagonal, target_extent, state, ops);
+      else
+        fill_diagonal<Score, false>(interior, diagonal, target_extent, state, ops);
+    }
+    if (diagonal <= target_extent && diagonal <= band)
+      set_cell(0, ops.boundary(diagonal));
+    if (diagonal <= query_extent && diagonal <= band)
+      set_cell(diagonal, ops.boundary(diagonal));
+    if (active.begin <= active.end) {
+      if (active.begin != 0)
+        set_cell(active.begin - 1, ops.neg_inf);
+      set_cell(active.end + 1, ops.neg_inf);
+    }
+
+    const auto start = find_start(
+        mode, query_extent, target_extent, diagonal, active, state.diagonal_current, wanted, ops);
+    if (start) {
+      const isize origin = band_origin(diagonal, band);
+      table = TraceTable{.cells = state.directions,
+                         .pitch = pitch,
+                         .cursor = diagonal * pitch +
+                                   static_cast<usize>(static_cast<isize>(*start) - origin),
+                         .query_span = static_cast<u32>(*start),
+                         .target_span = static_cast<u32>(diagonal - *start)};
+      return true;
+    }
+
+    std::swap(state.diagonal_minus_two, state.diagonal_minus_one);
+    std::swap(state.diagonal_minus_one, state.diagonal_current);
+    std::swap(state.insertion_previous, state.insertion_current);
+    std::swap(state.deletion_previous, state.deletion_current);
+  }
+  return false;
+}
+
+bool simd_trace_fill(bool narrow,
+                     AlignScore endpoint,
+                     Scoring scoring,
+                     Mode mode,
+                     Arena *arena,
+                     usize pitch,
+                     const u8 *query_keys,
+                     const u8 *target_keys,
+                     TraceTable &table) {
+  if (narrow)
+    return fill_trace_table<i16>(
+        endpoint, scoring, mode, arena, pitch, query_keys, target_keys, table);
+  return fill_trace_table<i32>(
+      endpoint, scoring, mode, arena, pitch, query_keys, target_keys, table);
+}
+
+} // namespace HWY_NAMESPACE
+} // namespace actoralign
+HWY_AFTER_NAMESPACE();
+
+#if HWY_ONCE
+namespace actoralign {
+
+HWY_EXPORT(simd_score);
+HWY_EXPORT(simd_trace_fill);
+
+static constexpr i32 SATURATED = std::numeric_limits<i32>::max();
+static constexpr usize INITIAL_BAND = 63;
+
+void score_batch_as(Kernel kernel,
+                    bool narrow,
+                    Seq query,
+                    Seqs targets,
+                    Scoring scoring,
+                    Mode mode,
+                    Arena *arena,
+                    std::span<AlignScore> output) {
+  HWY_DYNAMIC_DISPATCH(simd_score)(kernel, narrow, query, targets, scoring, mode, arena, output);
+  if (!narrow)
+    return;
+  std::vector<usize> saturated;
+  for (usize index = 0; index < targets.size(); ++index)
+    if (output[index].score == SATURATED)
+      saturated.push_back(index);
+  if (saturated.empty())
+    return;
+  std::vector<Seq> subset;
+  for (const usize index : saturated)
+    subset.push_back(targets[index]);
+  std::vector<AlignScore> scores(saturated.size());
+  score_batch_as(kernel, false, query, subset, scoring, mode, arena, scores);
+  for (usize position = 0; position < saturated.size(); ++position)
+    output[saturated[position]] = scores[position];
+}
+
+void score_batch(Kernel kernel,
+                 Seq query,
+                 Seqs targets,
+                 Scoring scoring,
+                 Mode mode,
+                 Arena *arena,
+                 std::span<AlignScore> output) {
+  usize extent = 0;
+  usize bases = 0;
+  for (const Seq target : targets) {
+    extent = std::max(extent, target.size());
+    bases += target.size();
+  }
+  const bool narrow = score_fits_i16(query.size(), extent, scoring, mode);
+  if (kernel == Kernel::Automatic)
+    kernel = kernel_select(query.size(), targets.size(), extent, bases, scoring, mode);
+  score_batch_as(kernel, narrow, query, targets, scoring, mode, arena, output);
+}
+
+// The trace fill keeps plain signed scores, so both the highest cell and the lowest gap
+// intermediate must fit the width.
+static bool trace_fits_i16(usize query_extent, usize target_extent, Scoring scoring) {
+  const i64 shorter = static_cast<i64>(std::min(query_extent, target_extent));
+  const i64 longer = static_cast<i64>(std::max(query_extent, target_extent));
+  const i64 maximum = static_cast<i64>(scoring.match) * shorter;
+  const i64 minimum = static_cast<i64>(scoring.mismatch) * shorter + 2 * scoring.gap_open +
+                      static_cast<i64>(scoring.gap_extend) * longer;
+  const i64 margin = 2 * (-scoring.mismatch - scoring.gap_open - scoring.gap_extend) + 1024;
+  return maximum <= std::numeric_limits<i16>::max() &&
+         minimum - margin >= std::numeric_limits<i16>::lowest();
+}
+
+static Alignment build_cigar(
+    Seq query, Seq target, AlignScore endpoint, const TraceTable &table, Cigar &cigar) {
+  enum class State : u8 {
+    Main,
+    Insertion,
+    Deletion
+  };
+  usize query_position = table.query_span;
+  usize target_position = table.target_span;
+  usize diagonal = query_position + target_position;
+  usize cursor = table.cursor;
+  State state = State::Main;
+  cigar.clear();
+
+  while (query_position != 0 || target_position != 0) {
+    u8 direction;
+    if (query_position == 0)
+      direction = TRACE_DELETION | (target_position > 1 ? u8{TRACE_DELETION_EXTENDS} : u8{0});
+    else if (target_position == 0)
+      direction = TRACE_INSERTION | (query_position > 1 ? u8{TRACE_INSERTION_EXTENDS} : u8{0});
+    else
+      direction = table.cells[cursor];
+
+    if (state == State::Main && (direction & 0x3) == TRACE_DIAGONAL) {
+      const Base query_base = query[endpoint.query_end - query_position];
+      const Base target_base = target[endpoint.target_end - target_position];
+      const bool identical = base_identical(query_base, target_base);
+      cigar_push(cigar, CigarOp{1, identical ? CigarKind::Match : CigarKind::Mismatch});
+      --query_position;
+      --target_position;
+      diagonal -= 2;
+      cursor -= 2 * table.pitch;
+      continue;
+    }
+    if (state == State::Main)
+      state = (direction & 0x3) == TRACE_INSERTION ? State::Insertion : State::Deletion;
+
+    if (state == State::Insertion) {
+      cigar_push(cigar, CigarOp{1, CigarKind::Insertion});
+      --query_position;
+      cursor -= table.pitch + (diagonal & 1U);
+      state = (direction & TRACE_INSERTION_EXTENDS) != 0 ? State::Insertion : State::Main;
+    } else {
+      cigar_push(cigar, CigarOp{1, CigarKind::Deletion});
+      --target_position;
+      cursor -= table.pitch - static_cast<usize>((diagonal & 1U) == 0);
+      state = (direction & TRACE_DELETION_EXTENDS) != 0 ? State::Deletion : State::Main;
+    }
+    --diagonal;
+  }
+
+  return Alignment{
+      .query_begin = endpoint.query_end - table.query_span,
+      .query_end = endpoint.query_end,
+      .target_begin = endpoint.target_end - table.target_span,
+      .target_end = endpoint.target_end,
+      .score = endpoint.score,
+      .cigar_offset = 0,
+      .cigar_count = cigar.size(),
+  };
+}
+
+Alignment traceback(Seq query,
+                    Seq target,
+                    AlignScore endpoint,
+                    Scoring scoring,
+                    Mode mode,
+                    Arena *arena,
+                    Cigar &cigar) {
+  const bool narrow = trace_fits_i16(endpoint.query_end, endpoint.target_end, scoring);
+  const ArenaTemp frame(arena);
+  const usize lanes = hwy::VectorBytes() / (narrow ? sizeof(i16) : sizeof(i32));
+  auto keys = arena_push_span<u8>(arena, endpoint.query_end + endpoint.target_end + 2 * lanes);
+  u8 *query_keys = keys.data();
+  u8 *target_keys = query_keys + endpoint.query_end + lanes;
+  std::ranges::fill(keys, u8{15});
+  for (usize index = 0; index < endpoint.query_end; ++index)
+    query_keys[index] = query[endpoint.query_end - 1 - index].value;
+  for (usize index = 0; index < endpoint.target_end; ++index)
+    target_keys[index] = target[index].value;
+
+  const usize maximum_band = std::max<usize>(endpoint.query_end, endpoint.target_end);
+  const usize length_difference = std::max(endpoint.query_end, endpoint.target_end) -
+                                  std::min(endpoint.query_end, endpoint.target_end);
+  const usize required_band = mode == Mode::Global ? length_difference : 0;
+  usize requested_band = std::min(std::max({INITIAL_BAND, required_band}), maximum_band);
+  for (;;) {
+    const ArenaTemp attempt(arena);
+    const usize pitch = align_up(requested_band + 1, lanes);
+    TraceTable table;
+    if (HWY_DYNAMIC_DISPATCH(simd_trace_fill)(
+            narrow, endpoint, scoring, mode, arena, pitch, query_keys, target_keys, table))
+      return build_cigar(query, target, endpoint, table, cigar);
+    const usize band = pitch - 1;
+    if (band >= maximum_band)
+      fatal("traceback endpoint not found");
+    requested_band = band >= (maximum_band - 1) / 2 ? maximum_band : band * 2 + 1;
+  }
+}
+
+} // namespace actoralign
+#endif

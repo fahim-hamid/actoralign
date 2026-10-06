@@ -1,63 +1,64 @@
 #!/usr/bin/env python3
+"""Benchmark runner: kernel suites, fresh-process runs, hardware counters, summaries.
+
+    benchmark.py kernels   [--filter RE] [--repetitions N] [--cpu N] [--validate RE]
+    benchmark.py executors [--filter RE] [--repetitions N]
+    benchmark.py run       [EXPERIMENT ...] [--only TEXT] [--force] [--plan] [--repeat N]
+    benchmark.py counters  --filter RE [--container NAME] [--cpu N] [--seconds S]
+    benchmark.py status
+    benchmark.py summary
+
+Every measurement is appended to a CSV file under benchmark-results/ the moment it finishes.
+"""
 
 import argparse
 import csv
-import datetime
-import hashlib
 import json
 import os
 import pathlib
 import platform
+import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 
-
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-BENCHMARKS = pathlib.Path(__file__).resolve().parent
-KERNEL_DATA = ROOT / "dataset" / "kernels"
-KERNELS = ("interseq", "striped", "scan", "antidiagonal", "scalar")
-TOOLS = ("actoralign", "sw-actors", "parasail", "seqan", "swipe", "blast")
-DEFAULT_CONFIG = BENCHMARKS / "benchmark.toml"
 RESULTS = ROOT / "benchmark-results"
-NULL_OUTPUT = os.devnull
+CONFIG = pathlib.Path(__file__).with_name("benchmark.toml")
+SCORE_ONLY = str(2**31 - 1)
+SCORING = {"linear": (2, -1, -2, -2), "affine": (2, -1, -5, -1)}
+RUN_FIELDS = ["experiment", "key", "dataset", "tool", "mode", "gaps", "stage", "threads", "batch", "cpuset",
+              "queries", "targets", "cells", "trial", "warmup", "wall_s", "cpu_user_s", "cpu_sys_s",
+              "max_rss_bytes", "gcups", "returncode", "status", "command"]
+KERNEL_FIELDS = ["suite", "case", "dataset", "mode", "gaps", "kernel", "width", "batch", "trace", "threads",
+                 "repetition", "iterations", "real_ms", "cpu_ms", "gcups", "batches", "traced", "run"]
+COUNTER_FIELDS = ["case", "event", "value", "seconds", "rate_per_s", "enabled_fraction"]
+STALL_SECONDS = 60
+HEARTBEAT_SECONDS = 30
 
 
-def sha256_bytes(value):
-    return hashlib.sha256(value).hexdigest()
+# ---------------------------------------------------------------- environment
 
-
-def sha256_file(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def write_json(path, value):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n")
-    os.replace(temporary, path)
-
-
-def command_output(command, timeout=10, allow_failure=False):
+def shell_output(command, timeout=10):
     try:
-        completed = subprocess.run(
-            command,
-            text=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-            check=False,
-        )
-        return completed.stdout.strip() if completed.returncode == 0 or allow_failure else ""
+        done = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        return (done.stdout + done.stderr).strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
+
+
+def cpu_model():
+    cpuinfo = pathlib.Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        for line in cpuinfo.read_text(errors="replace").splitlines():
+            if line.startswith("model name"):
+                return line.split(":", 1)[1].strip()
+    return shell_output(["sysctl", "-n", "machdep.cpu.brand_string"]) or platform.processor()
 
 
 def allowed_cpus():
@@ -66,1175 +67,641 @@ def allowed_cpus():
     return list(range(os.cpu_count() or 1))
 
 
-def cpu_model():
-    cpuinfo = pathlib.Path("/proc/cpuinfo")
-    if cpuinfo.exists():
-        for line in cpuinfo.read_text(errors="replace").splitlines():
-            if line.lower().startswith(("model name", "hardware")):
-                return line.split(":", 1)[1].strip()
-    if platform.system() == "Darwin":
-        value = command_output(["sysctl", "-n", "machdep.cpu.brand_string"])
-        if value:
-            return value
-        value = command_output(["sysctl", "-n", "hw.model"])
-        if value:
-            return value
-    return platform.processor() or platform.machine()
+def parse_cpuset(text):
+    cpus = set()
+    for part in text.split(","):
+        low, _, high = part.partition("-")
+        cpus.update(range(int(low), int(high or low) + 1))
+    return sorted(cpus)
 
 
-def cpu_features():
-    cpuinfo = pathlib.Path("/proc/cpuinfo")
-    if cpuinfo.exists():
-        for line in cpuinfo.read_text(errors="replace").splitlines():
-            if line.lower().startswith(("flags", "features")):
-                return sorted(set(line.split(":", 1)[1].split()))
-    if platform.system() == "Darwin":
-        features = []
-        for key in ("machdep.cpu.features", "machdep.cpu.leaf7_features"):
-            features.extend(command_output(["sysctl", "-n", key]).lower().split())
-        optional = command_output(["sysctl", "-a"])
-        for line in optional.splitlines():
-            if "hw.optional.arm.FEAT_" in line and line.rstrip().endswith(": 1"):
-                features.append(line.split(":", 1)[0].removeprefix("hw.optional.arm.").lower())
-        return sorted(set(features))
-    return []
-
-
-def physical_core_count(cpus):
-    cores = set()
-    for cpu in cpus:
-        topology = pathlib.Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
-        try:
-            package = (topology / "physical_package_id").read_text().strip()
-            core = (topology / "core_id").read_text().strip()
-            cores.add((package, core))
-        except OSError:
-            pass
-    if cores:
-        return len(cores)
-    if platform.system() == "Darwin":
-        value = command_output(["sysctl", "-n", "hw.physicalcpu"])
-        if value.isdigit():
-            return int(value)
-    return None
-
-
-def memory_metadata():
-    total = None
-    meminfo = pathlib.Path("/proc/meminfo")
-    if meminfo.exists():
-        for line in meminfo.read_text(errors="replace").splitlines():
-            if line.startswith("MemTotal:"):
-                total = int(line.split()[1]) * 1024
-                break
-    elif platform.system() == "Darwin":
-        value = command_output(["sysctl", "-n", "hw.memsize"])
-        total = int(value) if value.isdigit() else None
-
-    cgroup = {}
-    for name in ("memory.max", "cpu.max", "cpuset.cpus.effective"):
-        path = pathlib.Path("/sys/fs/cgroup") / name
-        try:
-            cgroup[name] = path.read_text().strip()
-        except OSError:
-            pass
-    return {"total_bytes": total, "cgroup": cgroup}
-
-
-def find_actoralign():
-    configured = os.environ.get("ACTORALIGN_BINARY")
-    candidates = [
-        pathlib.Path(configured) if configured else None,
-        ROOT / "build-bench" / "actoralign",
-        ROOT / "build-metrics" / "actoralign",
-        ROOT / "build" / "actoralign",
-    ]
-    for candidate in candidates:
-        if candidate and candidate.is_file() and os.access(candidate, os.X_OK):
-            return candidate.resolve()
-    found = shutil.which("actoralign")
-    return pathlib.Path(found).resolve() if found else ROOT / "build-bench" / "actoralign"
+def find_binary(name, environment=None):
+    configured = os.environ.get(environment) if environment else None
+    for candidate in [configured, *(str(ROOT / d / name) for d in ("build-bench", "build"))]:
+        if candidate and pathlib.Path(candidate).is_file():
+            return str(pathlib.Path(candidate).resolve())
+    return shutil.which(name) or name
 
 
 def tool_paths():
-    names = {
-        "actoralign": str(find_actoralign()),
-        "sw-actors": "swActor",
-        "parasail": "parasail_aligner",
-        "seqan": "seqan-bench",
-        "swipe": "swipe",
-        "blast": "blastn",
-        "makeblastdb": "makeblastdb",
-    }
-    result = {}
-    for name, value in names.items():
-        path = pathlib.Path(value)
-        if path.parent != pathlib.Path(".") or path.is_absolute():
-            result[name] = path.resolve()
-        else:
-            found = shutil.which(value)
-            result[name] = pathlib.Path(found).resolve() if found else path
-    return result
+    return {"actoralign": find_binary("actoralign", "ACTORALIGN_BINARY"), "sw-actors": find_binary("swActor"),
+            "parasail": find_binary("parasail_aligner"), "seqan": find_binary("seqan-bench"),
+            "swipe": find_binary("swipe"), "blast": find_binary("blastn"), "makeblastdb": find_binary("makeblastdb")}
 
 
-def compiler_metadata(actoralign):
-    cache = actoralign.parent / "CMakeCache.txt"
-    cmake = {}
-    if cache.exists():
-        wanted = {
-            "CMAKE_BUILD_TYPE",
-            "CMAKE_CXX_COMPILER",
-            "CMAKE_CXX_COMPILER_VERSION",
-            "CMAKE_CXX_FLAGS",
-            "CMAKE_CXX_FLAGS_RELEASE",
-        }
-        for line in cache.read_text(errors="replace").splitlines():
-            if "=" not in line or ":" not in line.split("=", 1)[0]:
-                continue
-            key = line.split(":", 1)[0]
-            if key in wanted:
-                cmake[key] = line.split("=", 1)[1]
-    compiler = cmake.get("CMAKE_CXX_COMPILER") or os.environ.get("CXX")
-    if not compiler:
-        compiler = shutil.which("clang++-23") or shutil.which("clang++") or shutil.which("c++")
-    version = command_output([compiler, "--version"]) if compiler else ""
-    native_target = ""
-    if compiler:
-        native_target = command_output(
-            [compiler, "-march=native", "-###", "-E", "-x", "c++", NULL_OUTPUT], timeout=10
-        )
-    return {
-        "path": str(compiler or ""),
-        "version": version,
-        "native_target": native_target,
-        "cmake": cmake,
-    }
+def write_metadata():
+    RESULTS.mkdir(exist_ok=True)
+    meta = {"time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "host": platform.node(), "platform": platform.platform(),
+            "cpu": cpu_model(), "cpus": allowed_cpus(), "git": shell_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"]),
+            "git_dirty": bool(shell_output(["git", "-C", str(ROOT), "status", "--short"])), "tools": tool_paths()}
+    (RESULTS / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
+    return meta
 
 
-def tool_version(name, path):
-    commands = {
-        "actoralign": [str(path), "--help"],
-        "sw-actors": [str(path), "--help"],
-        "parasail": [str(path), "-h"],
-        "seqan": [str(path), "--version"],
-        "swipe": [str(path), "-h"],
-        "blast": [str(path), "-version"],
-        "makeblastdb": [str(path), "-version"],
-    }
-    output = command_output(commands[name], timeout=5, allow_failure=True) if path.is_file() else ""
-    return output[:4096]
+def print_header(meta):
+    print(f"host {meta['host']}  cpu {meta['cpu']}  allowed cpus {len(meta['cpus'])}")
+    print(f"git {meta['git'][:12]}{' (dirty)' if meta['git_dirty'] else ''}  results {RESULTS}")
+    for name, path in meta["tools"].items():
+        print(f"  {name:<12} {path}{'' if pathlib.Path(path).is_file() else '  (missing)'}")
+    sys.stdout.flush()
 
 
-def machine_metadata(config_path, config_bytes, paths):
-    cpus = allowed_cpus()
-    actoralign = paths["actoralign"]
-    tools = {}
-    for name, path in paths.items():
-        tools[name] = {
-            "path": str(path),
-            "available": path.is_file() and os.access(path, os.X_OK),
-            "sha256": sha256_file(path) if path.is_file() else None,
-            "version": tool_version(name, path)
-            if name in {"actoralign", "sw-actors", "parasail", "seqan", "swipe", "blast", "makeblastdb"}
-            else "",
-        }
-    git_commit = command_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"])
-    git_status = command_output(["git", "-C", str(ROOT), "status", "--short"])
-    metadata = {
-        "schema": 1,
-        "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        "config": str(config_path),
-        "config_sha256": sha256_bytes(config_bytes),
-        "git": {"commit": git_commit, "dirty": bool(git_status), "status": git_status},
-        "system": {
-            "hostname": platform.node(),
-            "platform": platform.platform(),
-            "kernel": platform.release(),
-            "architecture": platform.machine(),
-            "python": platform.python_version(),
-            "container": pathlib.Path("/.dockerenv").exists(),
-            "memory": memory_metadata(),
-        },
-        "cpu": {
-            "model": cpu_model(),
-            "features": cpu_features(),
-            "allowed_cpus": cpus,
-            "available_threads": len(cpus),
-            "physical_cores": physical_core_count(cpus),
-            "lscpu": command_output(["lscpu", "-J"]) if shutil.which("lscpu") else "",
-        },
-        "compiler": compiler_metadata(actoralign),
-        "tools": tools,
-    }
-    identity = {
-        "system": {
-            key: metadata["system"][key]
-            for key in ("platform", "kernel", "architecture", "python", "container", "memory")
-        },
-        "cpu": {
-            key: metadata["cpu"][key]
-            for key in ("model", "features", "allowed_cpus", "available_threads", "physical_cores")
-        },
-        "compiler": metadata["compiler"],
-    }
-    metadata["identity"] = sha256_bytes(json.dumps(identity, sort_keys=True).encode())[:20]
-    return metadata
+# ------------------------------------------------------------------- datasets
 
+def fasta_records(path):
+    records, name, parts = [], None, []
+    with open(path) as handle:
+        for line in handle:
+            if line.startswith(">"):
+                if name is not None:
+                    records.append((name, "".join(parts)))
+                name, parts = line.rstrip("\n"), []
+            else:
+                parts.append(line.strip())
+    if name is not None:
+        records.append((name, "".join(parts)))
+    return records
+
+
+def subset_fasta(source, count, cache={}):
+    """Return (path, record count, base count) for the first `count` records of `source`."""
+    key = (str(source), count)
+    if key in cache:
+        return cache[key]
+    records = fasta_records(source)
+    if count and count < len(records):
+        records = records[:count]
+        path = RESULTS / "prepared" / f"{pathlib.Path(source).stem}_first{count}.fasta"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            with open(path, "w") as handle:
+                for name, bases in records:
+                    handle.write(f"{name}\n{bases}\n")
+    else:
+        path = pathlib.Path(source)
+    cache[key] = (path, len(records), sum(len(bases) for _, bases in records))
+    return cache[key]
+
+
+def resolve_dataset(spec, queries=None):
+    query = ROOT / spec.get("query", spec.get("fasta"))
+    target = ROOT / spec.get("target", spec.get("fasta"))
+    query_path, query_count, query_bases = subset_fasta(query, queries or spec.get("queries", 0))
+    target_path, target_count, target_bases = subset_fasta(target, spec.get("targets", 0))
+    return {"query": query_path, "target": target_path, "queries": query_count, "targets": target_count,
+            "cells": query_bases * target_bases}
+
+
+# ------------------------------------------------------------------- commands
+
+def actoralign_command(tools, data, mode, gaps, stage, threads, batch):
+    match, mismatch, gap_open, gap_extend = SCORING[gaps]
+    command = [tools["actoralign"], "--query", str(data["query"]), "--target", str(data["target"]),
+               "--output", os.devnull, "--threads", str(threads), "--mode", mode, "--max-batch-size", str(batch),
+               "--match", str(match), "--mismatch", str(mismatch)]
+    command += ["--gap", str(gap_open)] if gaps == "linear" else ["--gap-open", str(gap_open), "--gap-extend", str(gap_extend)]
+    if stage == "score":
+        return command + ["--output-format", "paf", "--score-threshold", SCORE_ONLY]
+    return command + ["--output-format", stage]
+
+
+def blast_database(target):
+    return str(RESULTS / "prepared" / f"{pathlib.Path(target).stem}_blastdb" / "db")
+
+
+def prepare_blast_database(tools, target):
+    prefix = pathlib.Path(blast_database(target))
+    if prefix.with_suffix(".ndb").exists():
+        return
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([tools["makeblastdb"], "-in", str(target), "-dbtype", "nucl", "-out", str(prefix),
+                    "-parse_seqids", "-blastdb_version", "4"], check=True, capture_output=True)
+
+
+def tool_command(tool, tools, data, gaps, threads):
+    """Local alignment commands of the alternative tools; None when the tool cannot run the case."""
+    match, mismatch, gap_open, gap_extend = SCORING[gaps]
+    open_first, extend = -gap_open, -gap_extend
+    query, target = str(data["query"]), str(data["target"])
+    if tool == "sw-actors":
+        if gaps != "linear":
+            return None
+        return [tools[tool], "-Q", query, "-S", target, "-O", os.devnull, "-A", str(threads), "-m", str(match),
+                "-M", str(mismatch), "-g", str(gap_open), "-R", "1", "-C", "1", f"--caf.scheduler.max-threads={threads}"]
+    if tool == "parasail":
+        return [tools[tool], "-a", "sw_trace_striped_16", "-d", "-x", "-o", str(open_first), "-e", str(extend),
+                "-M", str(match), "-X", str(-mismatch), "-t", str(threads), "-f", target, "-q", query,
+                "-g", os.devnull, "-O", "SAM"]
+    if tool == "seqan":
+        return [tools[tool], "--query", query, "--target", target, "--output", os.devnull, "--threads", str(threads),
+                "--gap-open", str(gap_open - gap_extend), "--gap-extend", str(gap_extend)]
+    database = blast_database(target)
+    if tool == "swipe":
+        return [tools[tool], "-p", "0", "-S", "1", "-i", query, "-d", database, "-r", str(match), "-q", str(mismatch),
+                "-G", str(open_first - extend), "-E", str(extend), "-a", str(threads), "-v", str(data["targets"]),
+                "-b", str(data["targets"]), "-e", "1e300", "-c", "0", "-o", os.devnull]
+    if tool == "blast":
+        return [tools[tool], "-query", query, "-db", database, "-out", os.devnull, "-num_threads", str(threads),
+                "-task", "blastn", "-reward", str(match), "-penalty", str(mismatch), "-gapopen", str(open_first - extend),
+                "-gapextend", str(extend), "-evalue", "1e300", "-max_target_seqs", str(data["targets"])]
+    raise ValueError(tool)
+
+
+# ----------------------------------------------------------------- run planning
 
 def load_config(path):
-    content = path.read_bytes()
-    config = tomllib.loads(content.decode())
-    unknown = set(config) - {"main", "alts"}
-    if unknown:
-        raise ValueError("unknown top-level config fields: " + ", ".join(sorted(unknown)))
-    entries = config.get("main", [])
-    if not entries:
-        raise ValueError("the config must contain at least one [[main]] input")
-    names = set()
-    allowed_main = {"name", "fasta", "batch_size", "threads"}
-    for entry in entries:
-        unknown = set(entry) - allowed_main
-        if unknown:
-            raise ValueError(f"unknown fields in [[main]]: {', '.join(sorted(unknown))}")
-        missing = allowed_main - set(entry)
-        if missing:
-            raise ValueError(f"missing fields in [[main]]: {', '.join(sorted(missing))}")
-        if entry["name"] in names:
-            raise ValueError(f"duplicate main input name: {entry['name']}")
-        names.add(entry["name"])
-        if not isinstance(entry["batch_size"], int) or entry["batch_size"] < 0:
-            raise ValueError(f"invalid batch size for {entry['name']}")
-        if not isinstance(entry["threads"], list) or not entry["threads"]:
-            raise ValueError(f"threads for {entry['name']} must be a non-empty list")
-        fasta = (ROOT / entry["fasta"]).resolve()
-        if not fasta.is_file():
-            raise ValueError(f"missing FASTA for {entry['name']}: {fasta}")
-        entry["fasta"] = fasta
-    alts = config.get("alts", {})
-    unknown = set(alts) - {"inputs", "threads", "tools"}
-    if unknown:
-        raise ValueError("unknown fields in [alts]: " + ", ".join(sorted(unknown)))
-    for name in alts.get("inputs", []):
-        if name not in names:
-            raise ValueError(f"unknown [alts] input: {name}")
-    for tool in alts.get("tools", []):
-        if tool not in TOOLS:
-            raise ValueError(f"unknown alternative tool: {tool}")
-    config["results"] = RESULTS
-    return config, content
+    return tomllib.loads(path.read_text())
 
 
-def resolve_threads(values, maximum, context, warnings):
-    result = []
-    for value in values:
-        if value == "max":
-            thread = maximum
-        elif isinstance(value, int) and value > 0:
-            thread = value
-        else:
-            raise ValueError(f"invalid thread count {value!r} for {context}")
-        if thread > maximum:
-            warnings.add(f"{context}: skipping {thread} threads; only {maximum} CPUs are available")
-            continue
-        result.append(thread)
-    result = sorted(set(result), reverse=True)
-    if not result:
-        raise ValueError(f"no usable thread counts for {context}")
-    return result
-
-
-FASTA_CACHE = {}
-FILE_HASH_CACHE = {}
-
-
-def fasta_metadata(path):
-    path = path.resolve()
-    if path in FASTA_CACHE:
-        return FASTA_CACHE[path]
-    digest = hashlib.sha256()
-    lengths = []
-    length = None
-    with path.open("rb") as source:
-        for line in source:
-            digest.update(line)
-            if line.startswith(b">"):
-                if length is not None:
-                    lengths.append(length)
-                length = 0
-            elif length is not None:
-                length += sum(not chr(byte).isspace() for byte in line)
-    if length is not None:
-        lengths.append(length)
-    if not lengths:
-        raise ValueError(f"no FASTA records in {path}")
-    result = {
-        "path": str(path),
-        "sha256": digest.hexdigest(),
-        "records": len(lengths),
-        "bases": sum(lengths),
-        "minimum_length": min(lengths),
-        "maximum_length": max(lengths),
-    }
-    FASTA_CACHE[path] = result
-    return result
-
-
-def actoralign_command(paths, query, target, threads, batch_size, kernel="automatic", score_only=False):
-    command = [
-        str(paths["actoralign"]),
-        "--query",
-        str(query),
-        "--target",
-        str(target),
-        "--output",
-        NULL_OUTPUT,
-        "--output-format",
-        "paf",
-        "--threads",
-        str(threads),
-        "--max-batch-size",
-        str(batch_size),
-        "--kernel",
-        kernel,
-    ]
-    if score_only:
-        command.extend(("--score-threshold", str(2**31 - 1)))
-    return command
-
-
-def make_run(suites, dataset, tool, threads, batch_size, command, result_path, kernel="automatic", preparations=None):
-    query = fasta_metadata(dataset["query"])
-    target = fasta_metadata(dataset["target"])
-    return {
-        "suites": sorted(set(suites)),
-        "dataset": dataset["name"],
-        "query": query,
-        "target": target,
-        "tool": tool,
-        "kernel": kernel,
-        "threads": threads,
-        "batch_size": batch_size,
-        "pairs": query["records"] * target["records"],
-        "cells": query["bases"] * target["bases"],
-        "command": command,
-        "result_path": result_path,
-        "preparations": preparations or [],
-        "internal_metrics": tool == "actoralign",
-    }
-
-
-def preparation_for_blast(paths, results, dataset):
-    metadata = fasta_metadata(dataset["target"])
-    directory = results / "prepared" / metadata["sha256"][:16]
-    prefix = directory / "blastdb"
-    command = [
-        str(paths["makeblastdb"]),
-        "-in",
-        str(dataset["target"]),
-        "-dbtype",
-        "nucl",
-        "-out",
-        str(prefix),
-        "-parse_seqids",
-        "-blastdb_version",
-        "4",
-    ]
-    return {"name": "blast-database", "directory": directory, "command": command}, prefix
-
-
-def alternative_command(tool, paths, dataset, threads, output, results):
-    query = str(dataset["query"])
-    target = str(dataset["target"])
-    if tool == "sw-actors":
-        return [
-            str(paths[tool]),
-            "-Q",
-            query,
-            "-S",
-            target,
-            "-O",
-            output,
-            "-A",
-            str(threads),
-            "-m",
-            "2",
-            "-M",
-            "-1",
-            "-g",
-            "-2",
-            "-R",
-            "1",
-            "-C",
-            "1",
-            f"--caf.scheduler.max-threads={threads}",
-        ], []
-    if tool == "parasail":
-        return [
-            str(paths[tool]),
-            "-a",
-            "sw_trace_scan_32",
-            "-d",
-            "-x",
-            "-e",
-            "2",
-            "-o",
-            "2",
-            "-M",
-            "2",
-            "-X",
-            "1",
-            "-t",
-            str(threads),
-            "-f",
-            target,
-            "-q",
-            query,
-            "-g",
-            output,
-            "-O",
-            "SAM",
-        ], []
-    if tool == "seqan":
-        return [
-            str(paths[tool]),
-            "--query",
-            query,
-            "--target",
-            target,
-            "--output",
-            output,
-            "--threads",
-            str(threads),
-        ], []
-    preparation, prefix = preparation_for_blast(paths, results, dataset)
-    if tool == "swipe":
-        command = [
-            str(paths[tool]),
-            "-p",
-            "0",
-            "-S",
-            "1",
-            "-i",
-            query,
-            "-d",
-            str(prefix),
-            "-r",
-            "2",
-            "-q",
-            "-1",
-            "-G",
-            "0",
-            "-E",
-            "2",
-            "-a",
-            str(threads),
-            "-v",
-            str(fasta_metadata(dataset["target"])["records"]),
-            "-b",
-            str(fasta_metadata(dataset["target"])["records"]),
-            "-e",
-            "1e300",
-            "-c",
-            "0",
-            "-o",
-            output,
-        ]
-        return command, [preparation]
-    if tool == "blast":
-        command = [
-            str(paths[tool]),
-            "-query",
-            query,
-            "-db",
-            str(prefix),
-            "-out",
-            output,
-            "-num_threads",
-            str(threads),
-            "-task",
-            "blastn",
-            "-reward",
-            "2",
-            "-penalty",
-            "-1",
-            "-gapopen",
-            "2",
-            "-gapextend",
-            "2",
-            "-evalue",
-            "1e300",
-            "-max_target_seqs",
-            str(fasta_metadata(dataset["target"])["records"]),
-        ]
-        return command, [preparation]
-    raise ValueError(f"no adapter for {tool}")
-
-
-def expand_runs(config, suite, paths):
-    maximum = len(allowed_cpus())
-    results = config["results"]
-    warnings = set()
-    main_by_name = {}
+def plan_runs(config, names, tools, available):
     runs = []
-    selected = {"main", "kernel", "alts"} if suite == "all" else {suite}
-
-    for entry in config["main"]:
-        dataset = {"name": entry["name"], "query": entry["fasta"], "target": entry["fasta"]}
-        main_by_name[entry["name"]] = (entry, dataset)
-        if "main" not in selected:
+    for experiment in config["experiment"]:
+        if names and experiment["name"] not in names:
             continue
-        threads = resolve_threads(entry["threads"], maximum, entry["name"], warnings)
-        for thread in threads:
-            path = results / "main" / entry["name"] / f"batch-{entry['batch_size']}" / f"threads-{thread}" / "result.json"
-            runs.append(
-                make_run(
-                    ["main"],
-                    dataset,
-                    "actoralign",
-                    thread,
-                    entry["batch_size"],
-                    actoralign_command(paths, entry["fasta"], entry["fasta"], thread, entry["batch_size"]),
-                    path,
-                )
-            )
-
-    if "kernel" in selected:
-        manifest = json.loads((KERNEL_DATA / "manifest.json").read_text())
-        for case in manifest["cases"]:
-            dataset = {
-                "name": case["name"],
-                "query": KERNEL_DATA / case["query"],
-                "target": KERNEL_DATA / case["target"],
-            }
-            for batch_size in case["batch_sizes"]:
-                for kernel in KERNELS:
-                    path = results / "kernel" / case["name"] / kernel / f"batch-{batch_size}" / "result.json"
-                    runs.append(
-                        make_run(
-                            ["kernel"],
-                            dataset,
-                            "actoralign",
-                            1,
-                            batch_size,
-                            actoralign_command(
-                                paths,
-                                dataset["query"],
-                                dataset["target"],
-                                1,
-                                batch_size,
-                                kernel=kernel,
-                                score_only=True,
-                            ),
-                            path,
-                            kernel=kernel,
-                        )
-                    )
-
-    if "alts" in selected:
-        alts = config.get("alts", {})
-        threads = resolve_threads(alts.get("threads", [1, "max"]), maximum, "alts", warnings)
-        for input_name in alts.get("inputs", []):
-            entry, dataset = main_by_name[input_name]
-            for thread in threads:
-                for tool in alts.get("tools", []):
-                    if tool == "actoralign":
-                        path = results / "main" / input_name / f"batch-{entry['batch_size']}" / f"threads-{thread}" / "result.json"
-                        command = actoralign_command(
-                            paths, dataset["query"], dataset["target"], thread, entry["batch_size"]
-                        )
-                        preparations = []
-                    else:
-                        path = results / "alts" / input_name / tool / f"threads-{thread}" / "result.json"
-                        command, preparations = alternative_command(
-                            tool, paths, dataset, thread, NULL_OUTPUT, results
-                        )
-                    runs.append(
-                        make_run(
-                            ["alts"],
-                            dataset,
-                            tool,
-                            thread,
-                            entry["batch_size"],
-                            command,
-                            path,
-                            preparations=preparations,
-                        )
-                    )
-
-    deduplicated = {}
-    for run in runs:
-        key = str(run["result_path"])
-        if key in deduplicated:
-            deduplicated[key]["suites"] = sorted(set(deduplicated[key]["suites"] + run["suites"]))
-        else:
-            deduplicated[key] = run
-    return list(deduplicated.values()), sorted(warnings)
+        for dataset in experiment["datasets"]:
+            spec = config["datasets"][dataset]
+            for threads in experiment["threads"]:
+                if threads > available:
+                    continue
+                per_thread = experiment.get("queries_per_thread")
+                data = resolve_dataset(spec, per_thread * threads if per_thread else None)
+                for cpuset in experiment.get("cpusets", [""]):
+                    if cpuset and (threads > len(parse_cpuset(cpuset)) or not set(parse_cpuset(cpuset)) <= set(allowed_cpus())):
+                        print(f"skipping cpuset {cpuset} for {threads} threads: not within the allowed CPUs")
+                        continue
+                    for mode in experiment["modes"]:
+                        for gaps in experiment["gaps"]:
+                            for stage in experiment["stages"]:
+                                for batch in experiment.get("batch", [0]):
+                                    for tool in experiment.get("tools", ["actoralign"]):
+                                        if tool == "actoralign":
+                                            command = actoralign_command(tools, data, mode, gaps, stage, threads, batch)
+                                        elif mode != "local" or batch:
+                                            continue
+                                        else:
+                                            command = tool_command(tool, tools, data, gaps, threads)
+                                        if command is None:
+                                            continue
+                                        key = f"{experiment['name']}/{dataset}/{tool}/{mode}/{gaps}/{stage}/t{threads}/b{batch}"
+                                        if cpuset:
+                                            key += f"/cpus{cpuset}"
+                                        runs.append({"experiment": experiment["name"], "key": key, "dataset": dataset,
+                                                     "tool": tool, "mode": mode, "gaps": gaps, "stage": stage,
+                                                     "threads": threads, "batch": batch, "cpuset": cpuset,
+                                                     "queries": data["queries"], "targets": data["targets"],
+                                                     "target_path": str(data["target"]),
+                                                     "cells": data["cells"], "repeat": experiment.get("repeat", 5),
+                                                     "command": command})
+    return runs
 
 
-def executable_available(command):
-    path = pathlib.Path(command[0])
-    return path.is_file() and os.access(path, os.X_OK)
+# ------------------------------------------------------------------ measuring
 
-
-def run_label(run):
-    suite = "+".join(run["suites"])
-    detail = run["kernel"] if "kernel" in run["suites"] else run["tool"]
-    return f"{suite}/{run['dataset']}/{detail}/t{run['threads']}/b{run['batch_size']}"
-
-
-def run_spec(run, metadata):
-    executable = pathlib.Path(run["command"][0])
-    binary_hash = None
-    if executable.is_file():
-        if executable not in FILE_HASH_CACHE:
-            FILE_HASH_CACHE[executable] = sha256_file(executable)
-        binary_hash = FILE_HASH_CACHE[executable]
-    return {
-        "schema": 1,
-        "machine": metadata["identity"],
-        "query_sha256": run["query"]["sha256"],
-        "target_sha256": run["target"]["sha256"],
-        "tool": run["tool"],
-        "kernel": run["kernel"],
-        "threads": run["threads"],
-        "batch_size": run["batch_size"],
-        "command": run["command"],
-        "binary_sha256": binary_hash,
-    }
-
-
-def read_result(path):
+def child_usage(pid):
+    """CPU seconds and resident bytes of a running child, or None when unavailable."""
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        if sys.platform == "linux":
+            fields = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            ticks = os.sysconf("SC_CLK_TCK")
+            cpu = (int(fields[11]) + int(fields[12])) / ticks
+            rss = int(fields[21]) * os.sysconf("SC_PAGE_SIZE")
+            return cpu, rss
+        text = shell_output(["ps", "-o", "cputime=,rss=", "-p", str(pid)], timeout=2)
+        clock, rss = text.split()
+        parts = [float(part) for part in clock.split(":")]
+        return sum(part * 60**index for index, part in enumerate(reversed(parts))), int(rss) * 1024
+    except (OSError, ValueError, IndexError):
         return None
 
 
-def run_state(run, metadata):
-    result = read_result(run["result_path"])
-    if not result:
-        return "pending", None
-    if result.get("spec") == run_spec(run, metadata):
-        if result.get("status") == "ok":
-            return "complete", result
-        if result.get("status") == "failed":
-            return "failed", result
-    return "stale", result
+def format_seconds(seconds):
+    seconds = int(seconds)
+    if seconds < 3600:
+        return f"{seconds // 60:d}:{seconds % 60:02d}"
+    return f"{seconds // 3600:d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
 
 
-def all_results(results):
-    found = []
-    if not results.exists():
-        return found
-    for path in results.rglob("result.json"):
-        result = read_result(path)
-        if result and "spec" in result:
-            found.append(result)
-    return found
+class Progress:
+    """Status line on a terminal, heartbeat lines otherwise, and status.json for remote checks."""
+
+    def __init__(self, total):
+        self.total = total
+        self.done = 0
+        self.tty = sys.stdout.isatty()
+        self.last_heartbeat = 0.0
+        self.remaining_estimate = 0.0
+
+    def start(self, index, run, trial, repeat):
+        self.index, self.run, self.trial, self.repeat = index, run, trial, repeat
+        self.last_heartbeat = time.monotonic()
+
+    def tick(self, elapsed, usage, estimate, stalled):
+        cpu, rss = usage or (None, None)
+        detail = f"cpu {cpu:.0f}s  rss {rss / 2**20:.0f} MiB" if usage else "no usage info"
+        eta_run = f"~{format_seconds(estimate)}" if estimate else "?"
+        eta_all = format_seconds(self.remaining_estimate)
+        label = "warm-up" if self.trial == 0 else f"trial {self.trial}/{self.repeat}"
+        line = (f"  [{self.index}/{self.total}] {label}  {format_seconds(elapsed)} of {eta_run}  {detail}"
+                f"  remaining {eta_all}{'  STALLED' if stalled else ''}")
+        status = {"key": self.run["key"], "trial": self.trial, "elapsed_s": round(elapsed, 1), "estimate_s": round(estimate, 1),
+                  "cpu_s": cpu, "rss_bytes": rss, "stalled": stalled, "done": self.done, "total": self.total,
+                  "remaining_s": round(self.remaining_estimate), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+        (RESULTS / "status.json").write_text(json.dumps(status) + "\n")
+        if self.tty:
+            print("\r\033[K" + line[:shutil.get_terminal_size().columns - 1], end="", flush=True)
+        elif time.monotonic() - self.last_heartbeat >= HEARTBEAT_SECONDS:
+            print(line, flush=True)
+            self.last_heartbeat = time.monotonic()
+
+    def finish(self, text):
+        if self.tty:
+            print("\r\033[K", end="")
+        print(text, flush=True)
 
 
-def estimate_run(run, history):
-    if run["cells"] <= 0:
-        return None, "unknown"
-    candidates = []
-    for result in history:
-        if result.get("status") != "ok" or result.get("tool") != run["tool"]:
+def measure(command, cpuset, estimate, progress):
+    """Run one child; return wall, rusage, return code, status text and the last stderr lines."""
+    limit = max(600.0, 20 * estimate) if estimate else 3600.0
+    preexec = (lambda: os.sched_setaffinity(0, parse_cpuset(cpuset))) if cpuset and hasattr(os, "sched_setaffinity") else None
+    with tempfile.TemporaryFile() as errors:
+        start = time.monotonic()
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=errors, preexec_fn=preexec)
+        status, last_cpu, last_advance, usage = "ok", -1.0, start, None
+        while True:
+            pid, wait_status, rusage = os.wait4(process.pid, os.WNOHANG)
+            if pid:
+                break
+            time.sleep(0.25)
+            now = time.monotonic()
+            if int(now - start) != int(now - start - 0.25) or usage is None:
+                usage = child_usage(process.pid)
+                if usage and usage[0] > last_cpu:
+                    last_cpu, last_advance = usage[0], now
+                stalled = now - last_advance > STALL_SECONDS
+                progress.tick(now - start, usage, estimate, stalled)
+                if now - start > limit:
+                    process.send_signal(signal.SIGKILL)
+                    status = f"killed after {format_seconds(limit)}"
+        wall = time.monotonic() - start
+        errors.seek(0)
+        tail = errors.read().decode(errors="replace").strip().splitlines()[-3:]
+    code = os.waitstatus_to_exitcode(wait_status)
+    if code and status == "ok":
+        status = f"exit {code}"
+    scale = 1 if sys.platform == "darwin" else 1024
+    return {"wall_s": wall, "cpu_user_s": rusage.ru_utime, "cpu_sys_s": rusage.ru_stime,
+            "max_rss_bytes": rusage.ru_maxrss * scale, "returncode": code, "status": status, "stderr": tail}
+
+
+def append_row(path, fields, row):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        with path.open(newline="") as handle:
+            header = next(csv.reader(handle), [])
+        if header != fields:
+            stale = path.with_suffix(f".{time.strftime('%Y%m%dT%H%M%S')}.csv")
+            path.rename(stale)
+            print(f"column layout changed; moved the old file to {stale}")
+    new = not path.exists()
+    with path.open("a", newline="") as handle:
+        writer = csv.DictWriter(handle, fields, extrasaction="ignore")
+        if new:
+            writer.writeheader()
+        writer.writerow(row)
+        handle.flush()
+
+
+def read_rows(path):
+    if not path.exists():
+        return []
+    with path.open(newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def completed_trials(rows):
+    counts = {}
+    for row in rows:
+        if row["warmup"] == "0" and row["returncode"] == "0":
+            counts[row["key"]] = counts.get(row["key"], 0) + 1
+    return counts
+
+
+def command_run(arguments):
+    meta = write_metadata()
+    print_header(meta)
+    config = load_config(arguments.config)
+    tools = meta["tools"]
+    runs = plan_runs(config, set(arguments.experiments), tools, len(meta["cpus"]))
+    if arguments.only:
+        runs = [run for run in runs if any(text.lower() in run["key"].lower() for text in arguments.only)]
+    path = RESULTS / "runs.csv"
+    done = {} if arguments.force else completed_trials(read_rows(path))
+    pending = [run for run in runs if done.get(run["key"], 0) < (arguments.repeat or run["repeat"])]
+    print(f"{len(runs)} configurations, {len(pending)} pending")
+    if arguments.plan:
+        for run in runs:
+            state = "done" if run not in pending else "pending"
+            print(f"{state:<8} {run['key']}  cells {run['cells']:.3e}\n         {' '.join(run['command'])}")
+        return
+    progress = Progress(len(pending))
+    rates = {}
+    for row in read_rows(path):
+        if row["returncode"] == "0" and row["warmup"] == "0":
+            rates[(row["experiment"], row["threads"])] = float(row["gcups"])
+    failures = []
+    for index, run in enumerate(pending, 1):
+        repeat = arguments.repeat or run["repeat"]
+        print(f"[{index}/{len(pending)}] {run['key']}  cells {run['cells']:.3e}\n  {' '.join(run['command'])}", flush=True)
+        if not pathlib.Path(run["command"][0]).is_file():
+            progress.finish(f"  skipped: {run['command'][0]} is unavailable")
+            failures.append((run["key"], "binary unavailable"))
             continue
-        if result.get("kernel") != run["kernel"] or not result.get("cells") or not result.get("wall_ns"):
+        if run["tool"] in ("swipe", "blast"):
+            prepare_blast_database(tools, run["target_path"])
+        rate = rates.get((run["experiment"], str(run["threads"])), 8.0 * run["threads"])
+        for trial in range(0, repeat + 1):
+            progress.remaining_estimate = sum(
+                (other["repeat"] + 1) * other["cells"] / rates.get((other["experiment"], str(other["threads"])), 8.0 * other["threads"]) / 1e9
+                for other in pending[index:]) + (repeat - trial) * run["cells"] / rate / 1e9
+            progress.start(index, run, trial, repeat)
+            estimate = run["cells"] / rate / 1e9
+            sample = measure(run["command"], run["cpuset"], estimate, progress)
+            gcups = run["cells"] / sample["wall_s"] / 1e9
+            row = {**run, "trial": trial, "warmup": int(trial == 0), "gcups": gcups, "command": " ".join(run["command"]), **sample}
+            append_row(path, RUN_FIELDS, row)
+            label = "warm-up" if trial == 0 else f"trial {trial}/{repeat}"
+            progress.finish(f"  {label}: {gcups:8.3f} GCUPS  wall {sample['wall_s']:8.2f}s  cpu {sample['cpu_user_s'] + sample['cpu_sys_s']:8.1f}s"
+                            f"  rss {sample['max_rss_bytes'] / 2**20:6.0f} MiB  {sample['status']}")
+            if sample["returncode"]:
+                for line in sample["stderr"]:
+                    print(f"    {line}")
+                failures.append((run["key"], sample["status"]))
+                break
+            rate = gcups
+            rates[(run["experiment"], str(run["threads"]))] = gcups
+        progress.done += 1
+    (RESULTS / "status.json").write_text(json.dumps({"done": progress.done, "total": progress.total, "finished": True}) + "\n")
+    if failures:
+        print(f"\n{len(failures)} failed configurations:")
+        for key, reason in failures:
+            print(f"  {key}: {reason}")
+    command_summary(arguments)
+
+
+# ------------------------------------------------------------- kernel suites
+
+def regex_escape(text):
+    """Escape for std::regex (ECMAScript); re.escape would also escape '-' and '/', which it rejects."""
+    return re.sub(r"([.^$*+?()\[\]{}|\\])", r"\\\1", text)
+
+
+def kernel_fields(suite, name):
+    parts = name.split("/")
+    if suite == "executors":
+        dataset, mode, gaps, executor, threads, batch = parts
+        return {"dataset": dataset, "mode": mode, "gaps": gaps, "kernel": executor, "width": "auto",
+                "batch": batch.removeprefix("batch"), "trace": 0, "threads": threads.removeprefix("t")}
+    dataset, mode, gaps, kernel, width, batch = parts[:6]
+    return {"dataset": dataset, "mode": mode, "gaps": gaps, "kernel": kernel, "width": width,
+            "batch": batch.removeprefix("batch"), "trace": int(len(parts) > 6), "threads": 1}
+
+
+def command_suite(arguments, suite):
+    binary = find_binary("actoralign-bench" if suite == "kernels" else "actoralign-executors",
+                         "ACTORALIGN_BENCH" if suite == "kernels" else "ACTORALIGN_EXECUTORS")
+    meta = write_metadata()
+    print_header(meta)
+    pin = (lambda: os.sched_setaffinity(0, {arguments.cpu})) if arguments.cpu is not None and hasattr(os, "sched_setaffinity") else None
+    if suite == "kernels" and arguments.validate:
+        print(f"validating cases matching {arguments.validate!r}", flush=True)
+        done = subprocess.run([binary, f"--dataset={arguments.dataset}", f"--validate={arguments.validate}"], preexec_fn=pin)
+        if done.returncode:
+            sys.exit("validation failed")
+    listing = subprocess.run([binary, f"--dataset={arguments.dataset}", "--benchmark_list_tests=true"],
+                             capture_output=True, text=True, check=True)
+    cases = [name.removesuffix("/real_time") for name in listing.stdout.split()]
+    cases = [name for name in cases if re.search(arguments.filter, name)]
+    if not cases:
+        sys.exit(f"no cases match {arguments.filter!r}")
+    print(f"{len(cases)} cases, {arguments.repetitions} repetitions each", flush=True)
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as handle:
+        json_path = handle.name
+    selected = "^(" + "|".join(regex_escape(name) for name in cases) + ")/real_time$"
+    command = [binary, f"--dataset={arguments.dataset}", f"--benchmark_filter={selected}",
+               f"--benchmark_repetitions={arguments.repetitions}", "--benchmark_display_aggregates_only=true",
+               f"--benchmark_out={json_path}", "--benchmark_out_format=json", f"--benchmark_min_time={arguments.min_time}s"]
+    print(" ".join(command), flush=True)
+    done = subprocess.run(command, preexec_fn=pin)
+    rows = json.loads(pathlib.Path(json_path).read_text()).get("benchmarks", [])
+    pathlib.Path(json_path).unlink()
+    path = RESULTS / "kernels.csv"
+    run_id = time.strftime("%Y-%m-%dT%H:%M:%S")
+    for row in rows:
+        if row.get("run_type") != "iteration":
             continue
-        per_thread_rate = result["cells"] / result["wall_ns"] / max(1, result.get("threads", 1))
-        same_dataset = result.get("dataset") == run["dataset"]
-        candidates.append((same_dataset, per_thread_rate))
-    if candidates:
-        preferred = [rate for same, rate in candidates if same] or [rate for _, rate in candidates]
-        rate = statistics.median(preferred) * run["threads"]
-        return round(run["cells"] / rate), "measured"
-    fallback = {
-        "scalar": 0.5,
-        "striped": 4.0,
-        "scan": 4.0,
-        "antidiagonal": 3.0,
-        "interseq": 5.0,
-        "automatic": 3.0,
-    }.get(run["kernel"], 1.0)
-    return round(run["cells"] / (fallback * run["threads"])), "rough"
+        name = row["run_name"].removesuffix("/real_time")
+        fields = kernel_fields(suite, name)
+        append_row(path, KERNEL_FIELDS, {"suite": suite, "case": name, **fields,
+                                         "repetition": row.get("repetition_index", 0), "iterations": row["iterations"],
+                                         "real_ms": row["real_time"], "cpu_ms": row["cpu_time"],
+                                         "gcups": row["items_per_second"] / 1e9, "batches": row.get("batches", ""),
+                                         "traced": row.get("traced", ""), "run": run_id})
+    print(f"appended {sum(r.get('run_type') == 'iteration' for r in rows)} rows to {path}")
+    if done.returncode:
+        sys.exit(done.returncode)
 
 
-def format_duration(nanoseconds):
-    if nanoseconds is None:
-        return "?"
-    seconds = max(0, nanoseconds / 1e9)
-    if seconds < 60:
-        return f"{seconds:.1f}s"
-    minutes = int(seconds // 60)
-    seconds = int(seconds % 60)
-    if minutes < 60:
-        return f"{minutes}m{seconds:02d}s"
-    hours = minutes // 60
-    minutes %= 60
-    if hours < 48:
-        return f"{hours}h{minutes:02d}m"
-    days = hours // 24
-    hours %= 24
-    return f"{days}d{hours:02d}h"
+# ------------------------------------------------------------------ counters
 
-
-def format_bytes(value):
-    if value is None:
-        return "?"
-    number = float(value)
-    for suffix in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if number < 1024 or suffix == "TiB":
-            return f"{number:.1f}{suffix}"
-        number /= 1024
-
-
-def print_plan(runs, metadata, history):
-    rows = []
-    total = 0
-    unknown = False
-    for run in runs:
-        state, result = run_state(run, metadata)
-        estimate, confidence = estimate_run(run, history)
-        if state == "complete":
-            estimate = result.get("wall_ns", estimate)
-        elif estimate is None:
-            unknown = True
-        else:
-            total += estimate
-        available = executable_available(run["command"])
-        if run["preparations"] and not pathlib.Path(run["preparations"][0]["command"][0]).is_file():
-            available = False
-        rows.append((state, available, format_duration(estimate), confidence, run_label(run)))
-    print(f"machine: {metadata['cpu']['model']}")
-    print(
-        f"threads: {metadata['cpu']['available_threads']} available, "
-        f"{metadata['cpu']['physical_cores'] or '?'} physical"
-    )
-    compiler = metadata["compiler"]["version"].splitlines()
-    print(f"compiler: {compiler[0] if compiler else 'unknown'}")
-    print()
-    for state, available, estimate, confidence, label in rows:
-        marker = "ok" if available else "MISSING"
-        print(f"{state:8} {marker:7} {estimate:>9} {confidence:8}  {label}")
-    pending = sum(state != "complete" for state, _, _, _, _ in rows)
-    suffix = "+ unknown runs" if unknown else ""
-    print(f"\n{len(rows)} runs, {pending} pending; estimated pending time {format_duration(total)} {suffix}".rstrip())
-
-
-def filter_runs(runs, patterns):
-    if not patterns:
-        return runs
-    return [run for run in runs if any(pattern.lower() in run_label(run).lower() for pattern in patterns)]
-
-
-def live_process(pid):
-    if platform.system() == "Linux":
-        pids = [pid]
-        seen = set()
-        for current in pids:
-            if current in seen:
+def command_counters(arguments):
+    binary = arguments.binary or find_binary("actoralign-bench", "ACTORALIGN_BENCH")
+    prefix = ["docker", "exec", arguments.container] if arguments.container else []
+    inner = [binary, f"--dataset={arguments.dataset}"]
+    listing = subprocess.run(prefix + inner + ["--benchmark_list_tests=true"], capture_output=True, text=True, check=True)
+    cases = [name.removesuffix("/real_time") for name in listing.stdout.split()]
+    cases = [name for name in cases if re.search(arguments.filter, name)]
+    taskset = ["taskset", "-c", str(arguments.cpu)] if arguments.cpu is not None else []
+    print(f"{len(cases)} cases, {arguments.seconds}s of counters each, events {arguments.events}")
+    path = RESULTS / "counters.csv"
+    subprocess.run(prefix + ["pkill", "-f", "benchmark_min_time=600s"], capture_output=True)
+    for index, case in enumerate(cases, 1):
+        marker = f"--benchmark_filter=^{regex_escape(case)}/real_time$"
+        child = subprocess.Popen(prefix + taskset + inner + [marker, "--benchmark_min_time=600s", "--benchmark_repetitions=1"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            time.sleep(arguments.warmup)
+            if child.poll() is not None:
+                print(f"[{index}/{len(cases)}] {case}: bench process exited early with {child.returncode}")
                 continue
-            seen.add(current)
-            children = pathlib.Path(f"/proc/{current}/task/{current}/children")
+            pids = shell_output(["pgrep", "-f", marker]).split()
+            pids = [pid for pid in pids if pid != str(child.pid)] or [str(child.pid)]
+            # Counting per CPU rather than per process: the host cannot enumerate the threads of a
+            # process that runs as root inside the container, and the case is pinned to that CPU.
+            scope = ["-C", str(arguments.cpu)] if arguments.cpu is not None else ["-p", pids[-1]]
+            perf = subprocess.run(["perf", "stat", "-x", ",", "-e", arguments.events, *scope, "--", "sleep",
+                                   str(arguments.seconds)], capture_output=True, text=True)
+            if perf.returncode:
+                print(f"    perf failed: {perf.stderr.strip().splitlines()[-1] if perf.stderr.strip() else perf.returncode}")
+        finally:
+            child.kill()
+            child.wait()
+            # Killing the docker client leaves the process alive inside the container, and the
+            # marker is a regex that never matches a command line, so kill by the fixed flag and
+            # wait until the core is free before the next case starts.
+            for _ in range(50):
+                subprocess.run(prefix + ["pkill", "-f", "benchmark_min_time=600s"], capture_output=True)
+                if not shell_output(["pgrep", "-f", "benchmark_min_time=600s"]).strip():
+                    break
+                time.sleep(0.2)
+        print(f"[{index}/{len(cases)}] {case}")
+        for line in perf.stderr.splitlines():
+            parts = line.split(",")
+            if len(parts) < 3 or not parts[0].strip() or parts[0].startswith("#"):
+                continue
             try:
-                pids.extend(int(value) for value in children.read_text().split())
-            except OSError:
-                pass
-        rss = 0
-        cpu_seconds = 0.0
-        ticks = os.sysconf("SC_CLK_TCK")
-        for current in seen:
-            try:
-                status = pathlib.Path(f"/proc/{current}/status").read_text()
-                for line in status.splitlines():
-                    if line.startswith("VmRSS:"):
-                        rss += int(line.split()[1]) * 1024
-                        break
-                stat = pathlib.Path(f"/proc/{current}/stat").read_text()
-                fields = stat[stat.rfind(")") + 2 :].split()
-                cpu_seconds += (int(fields[11]) + int(fields[12])) / ticks
-            except (OSError, ValueError, IndexError):
-                pass
-        return {"rss_bytes": rss, "cpu_seconds": cpu_seconds}
-    if platform.system() == "Darwin":
-        output = command_output(["ps", "-o", "rss=,%cpu=", "-p", str(pid)], timeout=2)
-        fields = output.split()
-        if len(fields) >= 2:
-            try:
-                return {"rss_bytes": int(fields[0]) * 1024, "cpu_percent": float(fields[1])}
+                value = float(parts[0])
             except ValueError:
-                pass
-    return {"rss_bytes": None}
+                value = ""
+            enabled = parts[4] if len(parts) > 4 else ""
+            append_row(path, COUNTER_FIELDS, {"case": case, "event": parts[2], "value": value, "seconds": arguments.seconds,
+                                              "rate_per_s": value / arguments.seconds if value != "" else "",
+                                              "enabled_fraction": enabled})
+            print(f"    {parts[2]:<36} {parts[0]:>16}  {enabled}%")
+    print(f"wrote {path}")
 
 
-def render_progress(index, total, run, elapsed_ns, estimate_ns, remaining_ns, live, cpu_cores):
-    if estimate_ns:
-        fraction = min(0.99, elapsed_ns / estimate_ns)
-        current_remaining = max(0, estimate_ns - elapsed_ns)
-    else:
-        fraction = 0
-        current_remaining = None
-    width = 18
-    filled = min(width, int(width * fraction))
-    bar = "#" * filled + "-" * (width - filled)
-    eta = current_remaining + remaining_ns if current_remaining is not None else None
-    cpu = f"{cpu_cores:.1f} cores" if cpu_cores is not None else "CPU ?"
-    return (
-        f"[{index}/{total}] [{bar}] {fraction * 100:5.1f}% {run_label(run)} | "
-        f"elapsed {format_duration(elapsed_ns)} | suite ETA {format_duration(eta)} | "
-        f"{cpu} | RSS {format_bytes(live.get('rss_bytes'))}"
-    )
+# -------------------------------------------------------------------- summary
+
+def command_status(arguments):
+    path = RESULTS / "status.json"
+    if not path.exists():
+        sys.exit("no status.json; nothing has run")
+    status = json.loads(path.read_text())
+    if status.get("finished"):
+        print(f"finished: {status['done']}/{status['total']} configurations")
+        return
+    age = time.time() - time.mktime(time.strptime(status["time"][:19], "%Y-%m-%dT%H:%M:%S"))
+    print(f"{status['key']}  trial {status['trial']}  elapsed {format_seconds(status['elapsed_s'])} of ~{format_seconds(status['estimate_s'])}")
+    print(f"done {status['done']}/{status['total']}  remaining ~{format_seconds(status['remaining_s'])}  "
+          f"cpu {status['cpu_s']}  rss {(status['rss_bytes'] or 0) / 2**20:.0f} MiB  "
+          f"{'STALLED  ' if status['stalled'] else ''}status age {age:.0f}s")
 
 
-def usage_values(usage, sampled_peak):
-    if usage is None:
-        return {}
-    peak = int(usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024)
-    return {
-        "user_cpu_ns": round(usage.ru_utime * 1e9),
-        "system_cpu_ns": round(usage.ru_stime * 1e9),
-        "peak_rss_bytes": max(peak, sampled_peak),
-        "minor_page_faults": usage.ru_minflt,
-        "major_page_faults": usage.ru_majflt,
-        "voluntary_context_switches": usage.ru_nvcsw,
-        "involuntary_context_switches": usage.ru_nivcsw,
-        "input_blocks": usage.ru_inblock,
-        "output_blocks": usage.ru_oublock,
-    }
+def summarize_runs(rows):
+    groups = {}
+    for row in rows:
+        if row["warmup"] != "0" or row["returncode"] != "0":
+            continue
+        groups.setdefault(row["key"], []).append(row)
+    summary = []
+    for key, trials in sorted(groups.items()):
+        first = trials[0]
+        walls = [float(t["wall_s"]) for t in trials]
+        cpu = [float(t["cpu_user_s"]) + float(t["cpu_sys_s"]) for t in trials]
+        summary.append({field: first[field] for field in RUN_FIELDS[:13]} | {
+            "trials": len(trials), "wall_median_s": statistics.median(walls), "wall_min_s": min(walls), "wall_max_s": max(walls),
+            "gcups_median": float(first["cells"]) / statistics.median(walls) / 1e9,
+            "cpu_median_s": statistics.median(cpu), "max_rss_bytes": max(int(t["max_rss_bytes"]) for t in trials),
+            "cpu_utilisation": statistics.median(cpu) / statistics.median(walls),
+            "cells_per_cpu_s": float(first["cells"]) / statistics.median(cpu) if statistics.median(cpu) else ""})
+    by_key = {row["key"]: row for row in summary}
+    for row in summary:
+        base = by_key.get(re.sub(r"/t\d+/", "/t1/", row["key"]))
+        threads = int(row["threads"])
+        if base and threads > 1 and float(base["cells"]) == float(row["cells"]):
+            row["speedup"] = base["wall_median_s"] / row["wall_median_s"]
+            row["efficiency"] = row["speedup"] / threads
+        elif base and threads > 1:
+            row["speedup"] = (float(row["cells"]) / row["wall_median_s"]) / (float(base["cells"]) / base["wall_median_s"])
+            row["efficiency"] = row["speedup"] / threads
+        else:
+            row["speedup"] = row["efficiency"] = ""
+    return summary
 
 
-def derived_values(internal, wall_ns, usage):
-    metrics = internal.get("metrics", {})
-    kernel = metrics.get("kernel", {})
-    traceback = metrics.get("traceback", {})
-    actor_compute = metrics.get("actor_compute", {})
-    actor_coordinator = metrics.get("actor_coordinator", {})
-    actor_output = metrics.get("actor_output", {})
-    cells = kernel.get("work", 0)
-    computation_ns = kernel.get("inclusive_ns", 0) + traceback.get("inclusive_ns", 0)
-    actor_ns = (
-        actor_compute.get("self_ns", 0)
-        + actor_coordinator.get("inclusive_ns", 0)
-        + actor_output.get("self_ns", 0)
-    )
-    cpu_ns = usage.get("user_cpu_ns", 0) + usage.get("system_cpu_ns", 0)
-    return {
-        "instrumented_cells": cells,
-        "wall_gcups": cells / wall_ns if cells and wall_ns else 0,
-        "kernel_gcups_per_worker_time": cells / kernel["inclusive_ns"]
-        if cells and kernel.get("inclusive_ns")
-        else 0,
-        "actor_ns": actor_ns,
-        "computation_ns": computation_ns,
-        "actor_computation_ratio": actor_ns / computation_ns if computation_ns else 0,
-        "actor_kernel_ratio": actor_ns / kernel["inclusive_ns"]
-        if kernel.get("inclusive_ns")
-        else 0,
-        "average_cpu_parallelism": cpu_ns / wall_ns if wall_ns else 0,
-    }
-
-
-def wait_process(process, index, total, run, estimate_ns, remaining_ns, started_ns):
-    terminal = sys.stdout.isatty()
-    interval = 0.5 if terminal else 30.0
-    next_update = time.monotonic() + interval
-    previous_cpu = None
-    previous_time = None
-    sampled_peak = 0
-    usage = None
-    while True:
-        try:
-            waited, status, usage = os.wait4(process.pid, os.WNOHANG)
-        except AttributeError:
-            waited = 0
-            status = 0
-            if process.poll() is not None:
-                waited = process.pid
-        if waited:
-            if hasattr(os, "waitstatus_to_exitcode"):
-                process.returncode = os.waitstatus_to_exitcode(status)
-            break
-        now = time.monotonic()
-        if now >= next_update:
-            live = live_process(process.pid)
-            sampled_peak = max(sampled_peak, live.get("rss_bytes") or 0)
-            cpu_cores = None
-            if "cpu_percent" in live:
-                cpu_cores = live["cpu_percent"] / 100
-            elif "cpu_seconds" in live and previous_cpu is not None:
-                cpu_cores = (live["cpu_seconds"] - previous_cpu) / (now - previous_time)
-            previous_cpu = live.get("cpu_seconds")
-            previous_time = now
-            elapsed = time.perf_counter_ns() - started_ns
-            line = render_progress(index, total, run, elapsed, estimate_ns, remaining_ns, live, cpu_cores)
-            if terminal:
-                print("\r" + line + "\x1b[K", end="", flush=True)
-            else:
-                print(line, flush=True)
-            next_update = now + interval
-        time.sleep(0.05)
-    if terminal:
-        print("\r\x1b[K", end="", flush=True)
-    return usage, sampled_peak
-
-
-def ensure_prepared(preparation):
-    directory = preparation["directory"]
-    marker = directory / "prepared.json"
-    executable = pathlib.Path(preparation["command"][0])
-    if not executable.is_file():
-        raise RuntimeError(f"missing preparation tool: {executable}")
-    spec = {
-        "command": preparation["command"],
-        "executable_sha256": sha256_file(executable),
-    }
-    existing = read_result(marker)
-    if existing and all(existing.get(key) == value for key, value in spec.items()):
-        if any(directory.glob("blastdb.*")):
-            return
-    directory.mkdir(parents=True, exist_ok=True)
-    log = directory / "prepare.log"
-    started = time.perf_counter_ns()
-    with log.open("wb") as output:
-        completed = subprocess.run(preparation["command"], stdout=output, stderr=subprocess.STDOUT)
-    if completed.returncode != 0:
-        raise RuntimeError(f"preparation failed; see {log}")
-    spec["wall_ns"] = time.perf_counter_ns() - started
-    write_json(marker, spec)
-
-
-def execute_run(run, metadata, estimate_ns, remaining_ns, index, total, force):
-    state, result = run_state(run, metadata)
-    if state == "complete" and not force:
-        suites = sorted(set(result.get("suites", []) + run["suites"]))
-        if suites != result.get("suites"):
-            result["suites"] = suites
-            write_json(run["result_path"], result)
-        return result, "skipped"
-    if state == "stale" and not force:
-        raise RuntimeError(f"stale result at {run['result_path']}; pass --force to replace it")
-    if not executable_available(run["command"]):
-        raise RuntimeError(f"missing executable: {run['command'][0]}")
-    for preparation in run["preparations"]:
-        ensure_prepared(preparation)
-
-    directory = run["result_path"].parent
-    directory.mkdir(parents=True, exist_ok=True)
-    metrics_path = directory / "metrics.json"
-    metrics_path.unlink(missing_ok=True)
-    environment = os.environ.copy()
-    if run["internal_metrics"]:
-        environment["ACTORALIGN_METRICS"] = str(metrics_path)
-    else:
-        environment.pop("ACTORALIGN_METRICS", None)
-    started_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    started_ns = time.perf_counter_ns()
-    with (directory / "stdout.log").open("wb") as stdout, (directory / "stderr.log").open(
-        "wb"
-    ) as stderr:
-        process = subprocess.Popen(run["command"], env=environment, stdout=stdout, stderr=stderr)
-        try:
-            usage, sampled_peak = wait_process(
-                process, index, total, run, estimate_ns, remaining_ns, started_ns
-            )
-        except KeyboardInterrupt:
-            process.terminate()
-            try:
-                os.wait4(process.pid, 0)
-            except (AttributeError, ChildProcessError):
-                process.wait()
-            raise
-    wall_ns = time.perf_counter_ns() - started_ns
-    usage = usage_values(usage, sampled_peak)
-    internal_available = True
-    try:
-        internal = json.loads(metrics_path.read_text())
-    except (OSError, json.JSONDecodeError):
-        internal_available = False
-        internal = {"metrics": {}, "counters": {}}
-    measurement_ok = process.returncode == 0 and (
-        not run["internal_metrics"] or internal_available
-    )
-    result = {
-        "schema": 1,
-        "status": "ok" if measurement_ok else "failed",
-        "exit_code": process.returncode,
-        "started_at": started_at,
-        "suites": run["suites"],
-        "dataset": run["dataset"],
-        "tool": run["tool"],
-        "kernel": run["kernel"],
-        "threads": run["threads"],
-        "batch_size": run["batch_size"],
-        "pairs": run["pairs"],
-        "cells": run["cells"],
-        "command": run["command"],
-        "query": run["query"],
-        "target": run["target"],
-        "wall_ns": wall_ns,
-        **usage,
-        "internal_metrics": internal_available and run["internal_metrics"],
-        "metrics": internal.get("metrics", {}),
-        "counters": internal.get("counters", {}),
-        "derived": derived_values(internal, wall_ns, usage),
-        "machine": {
-            "identity": metadata["identity"],
-            "cpu": metadata["cpu"]["model"],
-            "available_threads": metadata["cpu"]["available_threads"],
-            "compiler": metadata["compiler"]["version"].splitlines()[0]
-            if metadata["compiler"]["version"]
-            else "unknown",
-        },
-        "spec": run_spec(run, metadata),
-    }
-    result["derived"]["workload_gcups"] = run["cells"] / wall_ns if wall_ns else 0
-    write_json(run["result_path"], result)
-    gcups = run["cells"] / wall_ns if wall_ns else 0
-    print(
-        f"[{index}/{total}] {result['status']:6} {run_label(run)} in {format_duration(wall_ns)} "
-        f"({gcups:.3f} GCUPS, peak {format_bytes(usage.get('peak_rss_bytes'))})"
-    )
-    if process.returncode != 0:
-        raise RuntimeError(f"benchmark failed; see {directory / 'stderr.log'}")
-    if run["internal_metrics"] and not internal_available:
-        raise RuntimeError(f"ActorAlign did not produce {metrics_path}")
-    return result, "ran"
-
-
-def flatten_result(result, path):
-    row = {
-        "run": str(path.parent),
-        "suites": ",".join(result.get("suites", [])),
-        "dataset": result.get("dataset"),
-        "tool": result.get("tool"),
-        "kernel": result.get("kernel"),
-        "threads": result.get("threads"),
-        "batch_size": result.get("batch_size"),
-        "pairs": result.get("pairs"),
-        "cells": result.get("cells"),
-        "wall_ns": result.get("wall_ns"),
-        "status": result.get("status"),
-        "exit_code": result.get("exit_code"),
-        "internal_metrics": result.get("internal_metrics"),
-        "command": " ".join(result.get("command", [])),
-    }
-    for field in (
-        "user_cpu_ns",
-        "system_cpu_ns",
-        "peak_rss_bytes",
-        "minor_page_faults",
-        "major_page_faults",
-        "voluntary_context_switches",
-        "involuntary_context_switches",
-        "input_blocks",
-        "output_blocks",
-    ):
-        row[field] = result.get(field)
-    for group in ("counters", "derived", "machine"):
-        for key, value in result.get(group, {}).items():
-            row[f"{group}.{key}"] = value
-    for metric, values in result.get("metrics", {}).items():
-        for key, value in values.items():
-            row[f"metric.{metric}.{key}"] = value
-    return row
+def summarize_kernels(rows):
+    """One row per case from its most recent run only; older runs of the same case stay in kernels.csv."""
+    groups = {}
+    for row in rows:
+        groups.setdefault((row["suite"], row["case"]), []).append(row)
+    summary = []
+    for (suite, case), reps in sorted(groups.items()):
+        latest = max(r.get("run", "") for r in reps)
+        reps = [r for r in reps if r.get("run", "") == latest]
+        gcups = [float(r["gcups"]) for r in reps]
+        summary.append({field: reps[0][field] for field in KERNEL_FIELDS[:10]} | {
+            "repetitions": len(reps), "gcups_median": statistics.median(gcups), "gcups_min": min(gcups), "gcups_max": max(gcups),
+            "real_ms_median": statistics.median(float(r["real_ms"]) for r in reps), "batches": reps[0]["batches"],
+            "traced": reps[0]["traced"], "run": latest})
+    return summary
 
 
 def write_csv(path, rows):
-    fields = sorted({field for row in rows for field in row})
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="") as output:
-        writer = csv.DictWriter(output, fields)
+    if not rows:
+        return
+    with path.open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
+    print(f"wrote {path} ({len(rows)} rows)")
 
 
-def export_results(results):
-    grouped = {}
-    rows = []
-    for path in sorted(results.rglob("result.json")):
-        result = read_result(path)
-        if not result or "spec" not in result:
-            continue
-        row = flatten_result(result, path)
-        rows.append(row)
-        grouped.setdefault(result.get("dataset", "unknown"), []).append(row)
-    if not rows:
-        raise RuntimeError(f"no completed benchmark results beneath {results}")
-    csv_directory = results / "csv"
-    write_csv(csv_directory / "all.csv", rows)
-    for dataset, dataset_rows in grouped.items():
-        write_csv(csv_directory / f"{dataset}.csv", dataset_rows)
-    print(f"exported {len(rows)} results to {csv_directory}")
+def command_summary(arguments):
+    runs = summarize_runs(read_rows(RESULTS / "runs.csv"))
+    write_csv(RESULTS / "summary.csv", runs)
+    kernels = summarize_kernels(read_rows(RESULTS / "kernels.csv"))
+    write_csv(RESULTS / "kernels_summary.csv", kernels)
+    if runs:
+        print(f"\n{'configuration':<82} {'GCUPS':>9} {'wall s':>9} {'cpu s':>9} {'RSS MiB':>8} {'speedup':>8} {'eff':>6}")
+        for row in runs:
+            speedup = f"{row['speedup']:8.2f}" if row["speedup"] != "" else f"{'':>8}"
+            efficiency = f"{row['efficiency']:6.2f}" if row["efficiency"] != "" else f"{'':>6}"
+            print(f"{row['key']:<82} {row['gcups_median']:9.3f} {row['wall_median_s']:9.2f} {row['cpu_median_s']:9.1f} "
+                  f"{row['max_rss_bytes'] / 2**20:8.0f} {speedup} {efficiency}")
+    if kernels:
+        print(f"\n{'case':<80} {'GCUPS':>9} {'min':>9} {'max':>9}")
+        for row in kernels:
+            print(f"{row['case']:<80} {row['gcups_median']:9.3f} {row['gcups_min']:9.3f} {row['gcups_max']:9.3f}")
 
+
+# ----------------------------------------------------------------------- main
 
 def main():
-    parser = argparse.ArgumentParser(description="ActorAlign paper benchmark suite")
-    parser.add_argument("--config", type=pathlib.Path, default=DEFAULT_CONFIG)
-    subparsers = parser.add_subparsers(dest="action", required=True)
-    for action in ("plan", "run"):
-        command = subparsers.add_parser(action)
-        command.add_argument("suite", choices=("all", "main", "kernel", "alts"), nargs="?", default="all")
-        command.add_argument("--only", action="append", default=[], metavar="TEXT")
-        if action == "run":
-            command.add_argument("--force", action="store_true")
-    subparsers.add_parser("export")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for suite in ("kernels", "executors"):
+        sub = commands.add_parser(suite, help=f"run the {suite} Google Benchmark suite")
+        sub.add_argument("--filter", default=".", help="regular expression over the case names")
+        sub.add_argument("--repetitions", type=int, default=5)
+        sub.add_argument("--min-time", type=float, default=0.5, help="seconds per repetition")
+        sub.add_argument("--cpu", type=int, help="pin the suite to one CPU")
+        sub.add_argument("--dataset", default=str(ROOT / "dataset" / "kernels"))
+        if suite == "kernels":
+            sub.add_argument("--validate", help="regular expression of cases to validate first, or 'all'")
+        sub.set_defaults(handler=lambda a, s=suite: command_suite(a, s))
+    run = commands.add_parser("run", help="time fresh processes from benchmark.toml")
+    run.add_argument("experiments", nargs="*", help="experiment names; default all")
+    run.add_argument("--config", type=pathlib.Path, default=CONFIG)
+    run.add_argument("--only", action="append", help="select configurations whose key contains this text")
+    run.add_argument("--repeat", type=int, help="override the timed trials per configuration")
+    run.add_argument("--force", action="store_true", help="repeat completed configurations")
+    run.add_argument("--plan", action="store_true", help="list configurations without running")
+    run.set_defaults(handler=command_run)
+    counters = commands.add_parser("counters", help="perf stat attached to kernel cases (host perf)")
+    counters.add_argument("--filter", required=True)
+    counters.add_argument("--container", help="docker container running the bench binary")
+    counters.add_argument("--binary", help="bench binary path (inside the container when --container is given)")
+    counters.add_argument("--cpu", type=int, help="taskset CPU for the bench process")
+    counters.add_argument("--seconds", type=float, default=10)
+    counters.add_argument("--warmup", type=float, default=3, help="seconds before counting starts")
+    counters.add_argument("--events", default="cycles,instructions,branches,branch-misses,L1-dcache-loads,L1-dcache-load-misses,"
+                          "ls_bad_status2.stli_other,ls_misal_loads.ma64,ls_dispatch.ld_dispatch,ls_dispatch.store_dispatch")
+    counters.add_argument("--dataset", default=str(ROOT / "dataset" / "kernels"))
+    counters.set_defaults(handler=command_counters)
+    commands.add_parser("status", help="print the running benchmark's status").set_defaults(handler=command_status)
+    commands.add_parser("summary", help="write summary.csv and kernels_summary.csv").set_defaults(handler=command_summary)
     arguments = parser.parse_args()
-
-    config_path = arguments.config.resolve()
-    try:
-        config, config_bytes = load_config(config_path)
-        paths = tool_paths()
-        metadata = machine_metadata(config_path, config_bytes, paths)
-        config["results"].mkdir(parents=True, exist_ok=True)
-        write_json(config["results"] / "metadata.json", metadata)
-        if arguments.action == "export":
-            export_results(config["results"])
-            return
-        runs, warnings = expand_runs(config, arguments.suite, paths)
-        for warning in warnings:
-            print(f"warning: {warning}", file=sys.stderr)
-        runs = filter_runs(runs, arguments.only)
-        if not runs:
-            raise ValueError("no benchmarks matched")
-        history = all_results(config["results"])
-        if arguments.action == "plan":
-            print_plan(runs, metadata, history)
-            return
-
-        pending = []
-        for run in runs:
-            state, result = run_state(run, metadata)
-            estimate, confidence = estimate_run(run, history)
-            pending.append({"run": run, "state": state, "estimate": estimate, "confidence": confidence})
-        total = len(pending)
-        for index, item in enumerate(pending, 1):
-            run = item["run"]
-            future = sum(
-                entry["estimate"] or 0
-                for entry in pending[index:]
-                if arguments.force or entry["state"] != "complete"
-            )
-            result, action = execute_run(
-                run,
-                metadata,
-                item["estimate"],
-                future,
-                index,
-                total,
-                arguments.force,
-            )
-            if action == "skipped":
-                print(f"[{index}/{total}] skip   {run_label(run)}")
-            elif result:
-                history.append(result)
-                for future_item in pending[index:]:
-                    future_item["estimate"], future_item["confidence"] = estimate_run(
-                        future_item["run"], history
-                    )
-        export_results(config["results"])
-    except (OSError, ValueError, RuntimeError) as error:
-        parser.error(str(error))
+    arguments.handler(arguments)
 
 
 if __name__ == "__main__":

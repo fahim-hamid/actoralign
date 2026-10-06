@@ -1,0 +1,280 @@
+# Kernel analysis, 2026-10-12
+
+One Zen 3 core (EPYC 7513, 3.65 GHz, AVX2), `uniform_2048`, i16, the pinned working tree.
+Measurements: `benchmark.py counters` (host `perf stat -C`), `asm.py` loop listings with
+llvm-mca znver3, `benchmark.py kernels` throughput. One vector is 16 cells.
+
+## Per-kernel numbers
+
+| kernel / mode / gaps | GCUPS | cycles/vector | instr/vector | IPC | FP0 FP1 FP2 FP3 % | FP uops/vector | loads/vector | stores/vector | reg-file stall % | branch miss /1000 v |
+|---|---|---|---|---|---|---|---|---|---|---|
+| interseq global linear | 28.3 | 2.06 | 10.4 | 5.04 | 84 85 85 84 | 7.0 | 2.0 | 1.0 | 12 | 0.2 |
+| interseq global affine | 19.0 | 3.08 | 15.0 | 4.88 | 80 81 81 80 | 9.9 | 3.0 | 2.0 | 13 | 0.3 |
+| interseq local linear | 20.4 | 2.87 | 13.2 | 4.61 | 80 82 62 60 | 8.2 | 2.7 | 1.1 | 12 | 8.8 |
+| interseq local affine | 15.3 | 3.81 | 17.7 | 4.64 | 84 85 63 61 | 11.1 | 3.6 | 2.1 | 7 | 6.3 |
+| striped global linear | 22.0 | 2.66 | 8.4 | 3.15 | 54 54 54 53 | 5.7 | 2.6 | 1.2 | 31 | 7.1 |
+| striped global affine | 10.0 | 5.86 | 24.4 | 4.16 | 59 59 59 59 | 13.8 | 4.5 | 3.2 | 16 | 15.7 |
+| striped local linear | 15.2 | 3.85 | 12.0 | 3.11 | 55 50 41 36 | 7.0 | 2.8 | 1.1 | 19 | 17.0 |
+| striped local affine | 12.0 | 4.87 | 19.2 | 3.95 | 74 77 48 50 | 12.1 | 3.8 | 2.4 | 17 | 14.7 |
+| antidiagonal global linear | 15.9 | 3.68 | 13.0 | 3.53 | 59 69 66 54 | 9.2 | 5.5 | 1.1 | 4 | 1.3 |
+| antidiagonal global affine | 11.0 | 5.29 | 19.5 | 3.68 | 60 67 64 56 | 13.1 | 7.5 | 3.1 | 4 | 3.1 |
+| antidiagonal local linear | 12.1 | 4.84 | 18.2 | 3.77 | 63 69 52 38 | 10.7 | 5.9 | 1.2 | 13 | 17.3 |
+| antidiagonal local affine | 9.7 | 6.05 | 26.5 | 4.38 | 70 76 52 44 | 14.6 | 7.8 | 3.3 | 16 | 12.0 |
+| scan global linear | 10.8 | 5.43 | 18.5 | 3.40 | 45 57 52 39 | 10.4 | 5.4 | 2.1 | 16 | 0.4 |
+| scan global affine | 7.8 | 7.50 | 25.4 | 3.39 | 52 61 57 48 | 16.4 | 6.4 | 3.1 | 13 | 0.5 |
+| scan local linear | 9.3 | 6.28 | 20.7 | 3.30 | 52 59 45 33 | 11.9 | 3.8 | 2.2 | 12 | 9.9 |
+| scan local affine | 7.2 | 8.14 | 28.0 | 3.45 | 63 67 48 39 | 17.7 | 4.9 | 3.2 | 13 | 6.0 |
+
+Machine limits per cycle: 4 FP pipes (saturating integer ops and `vpmaxsw` only on FP0/FP1 in
+practice, shuffles on FP1/FP2), 6-wide dispatch, 2 loads + 1 store of 256 bits, 16 ymm
+registers, 160-entry FP register file.
+
+## What binds each kernel
+
+**interseq, non-local.** Pipe-bound. All four FP pipes at 84 % with 7.0 uops per vector, IPC
+5.0. The loop is 10 instructions per vector: shuffle lookup, `vpmaddubsw` widen, north load,
+three adds, two maxes, one store, loop overhead. The absolute floor for this op count is
+7.0 / 4 = 1.75 cycles per vector; it runs at 2.06. Nothing is left to schedule; only fewer
+uops help.
+
+**interseq, local.** Same loop plus two unsigned saturating subtracts (the gap floors) and
+the running-maximum `vpmaxsw`. Those sit on FP0/FP1, which read 81 % while FP2/FP3 read 61 %.
+Branch misses at 9 per 1000 vectors come from the slow path that fires when a lane's maximum
+rises.
+
+**striped.** Latency-bound, not pipe-bound. Pipes at 54 %, IPC 3.1, and 31 % of cycles stalled
+on the FP register file in global linear: the in-column chain `score = max(., insertion)` then
+`insertion = score + open` is a 2-cycle recurrence per segment, so one column of 8 segments
+cannot finish in under 16 cycles whatever the width. llvm-mca marks the loop 98 % dependency-bound.
+Affine adds the lazy-F passes: 24 instructions per vector against 14 for the main loop, and
+16 branch misses per 1000 vectors from their exits.
+
+**antidiagonal.** Load-bound. 5.5 to 7.8 loads per vector, and three of them (`west`,
+`northwest`, affine `query_gap - 1`) are offset by one lane, so each is a split load that costs
+two load slots: about 8 slots per vector against the 2 per cycle the core sustains, which is the
+3.7 to 6 cycles measured. Peeling the edge blocks removed the mask work, so the interior loop is
+clean; the loads are now the whole story.
+
+**scan.** Three passes per column and two of them are serial chains. The main pass is fine
+(7 uops, independent segments). The prefix step is 4 log-steps per column, cheap. The second
+pass carries `carry = gap(score, carry)` segment to segment, the same 2-cycle chain as striped,
+and the compiler if-converted the bottom-lane `ExtractLane` into a vector spill to the stack,
+a scalar reload and a scalar store on every segment (`scan_*_2` listings: 12 stores per 4
+vectors where 4 are needed). Pipes at 50 %, IPC 3.4.
+
+## Improvements, ranked by expected gain per change
+
+| # | kernel | change | expected |
+|---|---|---|---|
+| 1 | antidiagonal | Load the three neighbour vectors aligned and build the one-lane-shifted operands with `vpalignr` from the adjacent block (needs ascending block order with the overwritten cell carried in a register, or an aligned load of the lower block). 5 split loads become 4 aligned loads plus 2 shuffles on the half-idle FP1/FP2. | global linear 15.9 to about 25, affine 11 to about 16 |
+| 2 | striped, scan | Interleave two targets per pass, as interseq interleaves two 16-lane chains: the two in-column chains are independent, so the 2-cycle recurrence overlaps. Profile is shared (same query). Register budget: about 6 live vectors per target. | striped global linear 22 to about 30, affine 10 to about 14; scan 10.8 to about 16 |
+| 3 | all local kernels | Floor only one gap term per cell: the cell maximum needs a single non-negative operand to be floored, so keep the unsigned saturating subtract on the vertical term and use plain adds for the horizontal chain. Gap states stay bounded because each is a max against a fresh finite term. Moves one or two uops per vector off FP0/FP1. | local linear 20.4 to about 23, local affine 15.3 to about 17 |
+| 4 | scan | Split the second pass at the bottom segment so the `ExtractLane` runs once per column instead of a spill, reload and store per segment. | scan +10 to 15 % |
+| 5 | interseq linear | Store `score + open` as the north row instead of `score` and fold `-open` into the lookup table, so the next row's `up` needs no add. Removes 1 of 7 FP uops. | global linear 28.3 to about 31 |
+| 6 | scan | The non-local main pass reads the `open` constant from the stack as a folded memory operand twice per segment (2 of its 4 loads per vector); keep it in a register. | scan non-local about 5 % |
+
+Not worth doing: unroll changes (measured), hoisting constants into registers (measured, loses),
+a third interseq chain (pipe-bound already).
+
+## Stack traffic
+
+Counted as `%rsp`-relative memory operands in the Linux clang-23 build (`asm.py` earlier also
+counted `%rbp`, which these kernels use as an ordinary array base, so its older "spills" numbers
+were wrong). Every hot DP loop is spill-free: interseq (both chain counts, all four cells),
+striped main pass, antidiagonal, scan main pass in local mode. Stack traffic exists in three
+places only:
+
+- scan second pass: the if-converted `ExtractLane` (one vector store, one scalar reload, one
+  scalar store per segment), item 4 above;
+- scan non-local main pass: the `open` constant as a folded memory operand, item 6;
+- cold prologue loops (key packing, boundary fills), irrelevant.
+
+The GapOps change on 2026-10-12 is what removed the last hot-loop spills: interseq affine had
+been reloading `open` and `extend` from the stack once per vector pair, which is the +8 % that
+change produced on global interseq. The arithmetic-bound reading of interseq (84 % on all four
+FP pipes) therefore stands.
+
+## How much is left
+
+The minimum work for one 16-cell vector of linear Smith-Waterman on AVX2 is about 5 FP uops
+(lookup, substitution add, two gap adds, two maxes, with the widen folded away), so the
+instruction-throughput ceiling is 1.25 cycles per vector, 47 GCUPS per core at 3.65 GHz.
+interseq global linear is at 60 % of that and at 85 % of its own op count's ceiling. Affine
+needs about 8 uops, ceiling 29 GCUPS, interseq is at 65 %.
+
+Realistic end state after items 1 to 5: interseq 31 / 22 / 23 / 17, striped 30 / 14 / 20 / 15,
+antidiagonal 25 / 16 / 19 / 13, scan 16 / 11 / 13 / 10 (global linear / global affine / local
+linear / local affine). Beyond that the only levers are fewer uops per cell, which means a
+different formulation (8-bit lanes for short scores, or AVX-512 lanes) rather than scheduling.
+
+## Measurement notes
+
+The counters command previously left bench processes alive on the pinned core between cases
+(the cleanup pattern was a regex that never matched), so earlier pipe tables that showed near
+identical counts across different kernels were mixtures. Fixed on 2026-10-12; this table is from
+the fixed run.
+
+## Outcome of the ranked items (same day)
+
+| item | result | kept |
+|---|---|---|
+| 1 antidiagonal aligned loads | Storing each block twice so the shifted loads never split a line: global linear +5 %, affine and local −9 to −12 %, 8192 nt −20 to −30 % (store port and L1 footprint). Reverted. The split loads are the cheaper evil. | no |
+| 2 striped two targets per pass | global linear 22.0 → 29.4, local linear 15.2 → 17.7. Affine lost 9–21 % because two sets of gap state plus the profile leave L1, so pairs apply to linear gaps only. | linear only |
+| 2 scan two targets | not done; scan is never the planner's choice. | — |
+| 3 one floored gap term per cell | correct and simpler to reason about, but no measurable change on any kernel: the saturating subtracts were not the binding constraint after the two-chain change. | yes |
+| 4 scan extract split | removed the per-segment spill, no measurable change (the serial carry chain dominates). | yes |
+| 5 interseq north = score + open | needs the lookup table biased by −open, which only fits when match − open ≤ 127, and in local mode the rescan can no longer invert the stored value, so it would help non-local only at the price of a scoring restriction. Not done. | — |
+
+Numbers after the batch (one core, uniform_2048, GCUPS; global linear / global affine / local
+linear / local affine): interseq 27.4 / 19.0 / 20.1 / 15.3, striped 29.4 / 9.8 / 17.7 / 11.6,
+antidiagonal 16.0 / 10.7 / 12.2 / 9.7, scan 10.7 / 7.8 / 9.2 / 7.1. Striped now leads global
+linear and every linear cell of `skewed_lengths` (21.8 and 16.1 against interseq 14.7 and
+12.8), which `kernel_select` does not yet know.
+
+## Structure (2026-10-12)
+
+`simd.cpp` is 1,700 lines: four production kernels (striped 203, scan 176, antidiagonal 171,
+interseq 243), the scalar oracle (75), the banded trace fill (230), shared pieces (`Params`,
+`LaneOps`, `GapOps`, `update_stripe_best`, `finish`, 250) and dispatch (100). Four ways exist to
+produce a substitution score (striped's Score profile arrays, scan's byte profile, antidiagonal's
+And-and-lookup, interseq's wide lookup), and every kernel keeps its own endpoint bookkeeping.
+
+Measured on uniform_2048 and skewed_lengths, striped beats antidiagonal in seven of eight cells
+and scan in all eight; antidiagonal's one win is global affine at 11.0 against 9.8. Interseq wins
+affine and local linear when batches are full; striped wins global linear always and every linear
+cell under length skew.
+
+Proposed macro changes, simplest first:
+
+1. Drop scan and antidiagonal from production. Two kernels remain, interseq for full batches and
+   striped for everything else (single targets, length skew, global linear). Removes about 350
+   lines plus their planner branches; the paper keeps their numbers from this document.
+2. Planner by measured strengths: linear non-local and skewed batches to striped, affine and local
+   full batches to interseq, occupancy threshold as now. Expected end-to-end gain on skewed
+   inputs 30 to 50 % since those currently run interseq at half its full-batch rate.
+3. One lookup: striped switches to the byte table (`profile_substitution_wide`), deleting the
+   Score profile arrays and the used-symbol bookkeeping (about 40 lines). Costs two FP ops per
+   segment where a load was; striped is latency-bound, so neutral or slightly positive.
+4. One endpoint tracker: a small struct holding anywhere, query_edge, target_edge and corner with
+   two methods (note bottom, note right) replaces the per-kernel copies and `finish`.
+5. One width path: i32 uses the same 16-bit-key lookup widened once more, so `make_profiles`
+   and `profile_substitution` go away and `WIDE_KEYS` disappears.
+
+Not proposed: merging striped and interseq (different layouts, both needed), row-blocking
+striped to enable affine pairs (gains stay below interseq), i8 lanes (scores exceed 255 for
+anything over 127 nt), and anything AVX-512.
+
+## Rewrite outcome (2026-10-13)
+
+`src/simd.cpp` was rewritten to the agreed shape: `Dp` (mode, scoring, bias, ceiling, gap
+magnitudes, byte table) plus free one-line helpers, one `Best` endpoint tracker, mode as runtime
+data, templates on Score, Linear and Chains only. Items 1, 2 and 4 above landed; item 5 landed
+for interseq and antidiagonal; item 3 was measured and reverted. Gate: 0 failures on
+uniform_2048, identity_99, query_short, occupancy and skewed_lengths for every kernel and width.
+
+Score model that survived measurement: local mode runs on signed scores (bias 0), every other
+mode on unsigned scores biased by the lower bound `mismatch*shorter + 2*open + extend*longer`.
+Every gap is an unsigned saturating subtraction, so in local mode the gap terms floor at zero and
+a negative diagonal term loses the signed max (the Smith-Waterman restart costs nothing), and in
+the other modes no term can go negative, so the unsigned max is exact over the full 65535 range.
+Only the signed instantiations track a per-cell maximum (`TRACKED<Score>`); the planner's fit
+check (`max - min <= 65535 - match`) makes saturation impossible elsewhere.
+
+Three variants were measured and rejected on the way, all gate-clean:
+
+| variant | cost | why rejected |
+|---|---|---|
+| signed, floor at 0, every mode | range halves to 32767 | 8192 nt global pairs fell to i32: long_uniform global 2 to 4x slower |
+| unsigned, every mode | wraps | local restart cell 0 plus a mismatch wraps to 65535 |
+| Farrar shift (lookup gives s+128, one saturating sub per cell) | +1 op per cell | 10 to 17 % on every linear loop by llvm-mca |
+
+Two regressions were found with `asm.py` on the offline AVX2 build, not by reasoning:
+
+- Striped and scan lost the precomputed query profile (item 3): the byte-table lookup is two FP
+  ops per segment where a folded load was. Global linear striped fell from 30.1 to 18.8 GCUPS.
+  Profiles are back; the shuffle lookup serves interseq (lanes are targets) and antidiagonal.
+- Gap constants read from `dp` were reloaded after every store (8 extra loads per striped
+  iteration): `dp`'s address escapes and the intrinsics' stores may alias it. Kernels now copy
+  `dp.gaps` into a local `Gaps` that only inlined helpers touch; loops are back to the earlier
+  counts (striped edge linear 59 instructions and 12.0 cycles per 8 vectors, interseq two-chain
+  edge linear 41 and 6.8 per 4, zero spills).
+
+GCUPS, one Zen 3 core, cpu 9, 3 repetitions, before the rewrite / after:
+
+| case | interseq | striped | scan | antidiagonal |
+|---|---|---|---|---|
+| uniform_2048 global linear | 27.5 / 26.8 | 30.1 / 28.1 | 10.7 / 11.5 | 15.0 / 15.1 |
+| uniform_2048 global affine | 18.8 / 18.2 | 8.5 / 9.1 | 7.5 / 8.0 | 10.4 / 10.3 |
+| uniform_2048 local linear | 20.3 / 20.5 | 17.5 / 17.0 | 9.3 / 9.8 | 10.6 / 11.9 |
+| uniform_2048 local affine | 15.3 / 15.2 | 10.1 / 11.5 | 7.1 / 7.5 | 9.0 / 9.2 |
+| long_uniform global linear | 9.7 / 9.9 | 19.2 / 18.8 | 10.8 / 11.6 | 15.2 / 14.0 |
+| long_uniform global affine | 7.2 / 7.1 | 8.0 / 8.2 | 7.5 / 8.1 | 8.7 / 8.3 |
+| skewed_lengths global linear | 14.8 / 14.7 | 21.8 / 21.7 | 10.2 / 10.9 | 15.0 / 14.8 |
+| skewed_lengths local affine | 9.3 / 9.3 | 11.2 / 11.1 | 7.1 / 7.4 | 8.8 / 8.6 |
+
+Within run-to-run noise everywhere; scan gained 5 to 10 % from the unsigned prefix pass (one
+saturating subtraction instead of a clamped saturating add). The planner now routes dense affine
+and local batches to interseq and everything else to striped; scan and antidiagonal stay
+selectable through `--kernel` for the comparison.
+
+## Restructure (2026-10-22)
+
+The kernels were reshaped to read like a compute shader: uniforms, buffers addressed by
+coordinates, a straight-line per-work-item body, and named cross-lane fixups.
+
+- One recurrence body. `dp_cell(diagonal, substitution, e, f)` and
+  `gap_next<Linear>(gaps, h, passing)` are Gotoh's three lines; every kernel's inner loop is
+  now the same seven statements (load neighbours, `e`, `h`, store, `track`, `f`, carry) over its
+  own geometry. The only `if constexpr (Linear)` left in a body is whether the affine state
+  buffer exists.
+- One vocabulary. `h`, `e` (gap along the target) and `f` (gap along the query) everywhere;
+  buffers are `h_prev`, `h_next`, `e_state`, `f_state`, `h_edge`.
+- Three visible stages per kernel. A data struct (`Striped`, `Scan`, `Antidiagonal`,
+  `Interseq`), `*_setup`, a body (`striped_column<Chains>`, `scan_column`,
+  `antidiagonal_step`, `interseq_row<Active>`), `*_finish`, and a `kernel_*` that is only the
+  dispatch. Lazy-F, the scan prefix and the local-endpoint search are named functions.
+- Buffers are `Tile<T>` read and written through `tile_at<Score>(tile, index, chain)`.
+- `Chains` is the one name for instances run in lockstep (striped target pairs, interseq
+  vectors).
+- The scalar i64 oracle is gone. Under clang on x86 it made the validation gate take 45
+  minutes; the gate now takes 14. References are cross-layout at 32 bits, where nothing can
+  saturate: interseq checks striped, striped checks scan, antidiagonal and the libraries. The
+  same rule holds in the unit tests and the end-to-end test. `Kernel::Scalar` no longer
+  exists; the A1 speedup baseline is scan.
+
+Two codegen rules came out of it, both caught by `asm.py` rather than by reading:
+
+1. A body must copy every uniform it reads out of the kernel's state struct into locals
+   (`gaps`, tiles, `begin`, `width`). The struct's address escapes to the setup and finish
+   functions, the intrinsics' stores may alias it, and every field reloads after every store:
+   24 to 44 extra loads per interseq iteration, 8 per striped iteration, before the copies.
+2. The lane count never travels as a runtime value into a body. `hn::Lanes(d)` is a constant of
+   the target; through `s.lanes` the segment offsets stopped folding into immediates (striped
+   ran out of general registers, 15 spills) and antidiagonal paid two integer divisions per
+   diagonal (20 % on global linear).
+
+With both applied the loops are instruction-for-instruction the pre-restructure ones: striped
+edge linear 59 instructions and 12.0 cycles per 8 vectors, interseq two-chain edge linear 41
+and 6.8 per 4, antidiagonal 15 and 3.0 per block, scan 16 and 3.0, zero spills.
+
+GCUPS, one Zen 3 core, cpu 9, 3 repetitions, before the restructure / after:
+
+| case | interseq | striped | scan | antidiagonal |
+|---|---|---|---|---|
+| uniform_2048 global linear | 26.8 / 26.2 | 28.1 / 27.4 | 11.5 / 10.7 | 15.1 / 15.2 |
+| uniform_2048 global affine | 18.2 / 18.0 | 9.1 / 9.0 | 8.0 / 7.6 | 10.3 / 10.5 |
+| uniform_2048 local linear | 20.5 / 19.6 | 17.0 / 16.9 | 9.8 / 9.3 | 11.9 / 11.6 |
+| uniform_2048 local affine | 15.2 / 14.4 | 11.5 / 11.7 | 7.5 / 7.1 | 9.2 / 9.3 |
+| long_uniform global linear | 9.9 / 10.1 | 18.8 / 18.5 | 11.6 / 10.8 | 14.0 / 14.0 |
+| skewed_lengths global linear | 14.7 / 14.6 | 21.7 / 21.8 | 10.9 / 10.0 | 14.8 / 14.7 |
+| skewed_lengths local affine | 9.3 / 8.8 | 11.1 / 11.3 | 7.4 / 6.9 | 8.6 / 8.7 |
+
+Within noise except two consistent small losses over two runs: interseq local (4 to 5 %) and
+scan (5 to 7 %). The interseq local loop has one more instruction than before (45 against 44);
+the scan body is identical by count, so its loss sits outside the leaf loop (the per-column
+`scan_column` call now copies its uniforms and re-derives the row pointer). Both are candidates
+for the next pass; neither changes the planner's choices.
+
+Line count: `simd.cpp` is 1,990 lines, up from 1,550. The kernels did not shrink: the state
+structs, setup functions and designated initialisers cost what the inlined lambdas saved. The
+gain is where a reader finds the math: each body is 30 to 40 lines and the dispatch 20.

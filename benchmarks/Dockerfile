@@ -13,20 +13,20 @@ RUN test "$(dpkg --print-architecture)" = amd64
 
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      build-essential ca-certificates cmake curl git gnupg libssl-dev make ninja-build \
-      parasail=${PARASAIL_VERSION} libparasail8t64=${PARASAIL_VERSION} python3 \
-      xz-utils zlib1g-dev \
+      build-essential ca-certificates cmake curl git gnupg libssl-dev make ninja-build pkg-config \
+      parasail=${PARASAIL_VERSION} libparasail8t64=${PARASAIL_VERSION} \
+      libparasail-dev=${PARASAIL_VERSION} python3 python3-matplotlib xz-utils zlib1g-dev \
     && curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o /usr/share/keyrings/llvm.asc \
     && echo "deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-${LLVM_VERSION} main" > /etc/apt/sources.list.d/llvm.list \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       clang-${LLVM_VERSION} libc++-${LLVM_VERSION}-dev libc++abi-${LLVM_VERSION}-dev \
-      libomp-${LLVM_VERSION}-dev lld-${LLVM_VERSION} \
+      libomp-${LLVM_VERSION}-dev lld-${LLVM_VERSION} llvm-${LLVM_VERSION} \
     && rm -rf /var/lib/apt/lists/*
 
 ENV CC=clang-${LLVM_VERSION}
 ENV CXX=clang++-${LLVM_VERSION}
-ENV PATH=/opt/bench/bin:${PATH}
+ENV PATH=/opt/bench/bin:/usr/lib/llvm-${LLVM_VERSION}/bin:${PATH}
 ENV LD_LIBRARY_PATH=/opt/bench/lib:/opt/bench/lib64
 WORKDIR /opt/source
 
@@ -107,6 +107,7 @@ RUN curl -fsSL \
       "ncbi-blast-${BLAST_VERSION}+/bin/makeblastdb" /opt/bench/bin/ \
     && rm -rf blast.tar.gz "ncbi-blast-${BLAST_VERSION}+"
 
+# ksw2, SSW, Opal and WFA2-lib are fetched by cmake/benchlibs.cmake at configure time.
 COPY . /opt/actoralign
 WORKDIR /opt/actoralign
 RUN cmake -S . -B build-bench -G Ninja \
@@ -114,9 +115,12 @@ RUN cmake -S . -B build-bench -G Ninja \
       -DCMAKE_CXX_COMPILER=${CXX} \
       -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native -DNDEBUG -stdlib=libc++ -Wno-c2y-extensions" \
       -DCMAKE_PREFIX_PATH=/opt/bench \
-    && cmake --build build-bench --target actoralign --parallel ${BUILD_JOBS} \
+      -DACTORALIGN_BUILD_BENCHMARKS=ON \
+      -DBUILD_TESTING=OFF \
+    && cmake --build build-bench --target actoralign actoralign-bench actoralign-executors --parallel ${BUILD_JOBS} \
     && python3 dataset/kernels/generate.py --check \
     && build-bench/actoralign --help >/dev/null \
+    && build-bench/actoralign-bench --list=1 | grep -c parasail \
     && seqan-bench --version \
     && blastn -version
 

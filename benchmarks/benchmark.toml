@@ -1,28 +1,102 @@
-[[main]]
-name = "human-500-5000"
-fasta = "dataset/human/human_genes_500_5000.fasta"
-batch_size = 0
-threads = [1, 2, 4, 8, 16, 32, "max"]
+# Datasets and experiments for benchmark.py. Paths are relative to the repository root.
+# A dataset aligns `query` against `target`; `fasta` is shorthand for both. `queries` and
+# `targets` take the first N records of each file.
 
-[[main]]
-name = "human-500-70000"
-fasta = "dataset/human/human_genes_500_70000.fasta"
-batch_size = 0
-threads = [1, 2, 4, 8, 16, 32, "max"]
+[datasets]
+human-500-5000 = { fasta = "dataset/human/human_genes_500_5000.fasta" }
+human-500-70000 = { fasta = "dataset/human/human_genes_500_70000.fasta" }
+human-10000-30000 = { fasta = "dataset/human/human_genes_10000_30000.fasta" }
+human-10000-30000-q40 = { fasta = "dataset/human/human_genes_10000_30000.fasta", queries = 40 }
+human-50000-70000-q100 = { fasta = "dataset/human/human_genes_50000_70000.fasta", queries = 100 }
+reads-short = { query = "dataset/reads/reads_short.fasta", target = "dataset/human/human_genes_500_5000.fasta" }
+reads-long = { query = "dataset/reads/reads_long.fasta", target = "dataset/human/human_genes_10000_30000.fasta" }
+tiny-many = { fasta = "dataset/kernels/tiny_many.fasta" }
+short-many = { fasta = "dataset/kernels/short_many.fasta" }
+medium-uniform = { fasta = "dataset/kernels/medium_uniform.fasta" }
+uniform-2048 = { fasta = "dataset/kernels/uniform_2048.fasta" }
+uniform-4096 = { fasta = "dataset/kernels/uniform_4096.fasta" }
+long-uniform = { fasta = "dataset/kernels/long_uniform.fasta" }
 
-[[main]]
-name = "human-10000-30000"
-fasta = "dataset/human/human_genes_10000_30000.fasta"
-batch_size = 0
-threads = [1, 2, 4, 8, 16, 32, "max"]
+# Experiment fields: datasets, modes, gaps (linear, affine), threads, stages (score, or an output
+# format with traceback), batch (max batch size, 0 automatic), cpusets (CPU lists; empty means
+# inherited), tools, repeat (timed trials), queries_per_thread (weak scaling).
 
-[[main]]
-name = "human-50000-70000"
-fasta = "dataset/human/human_genes_50000_70000.fasta"
-batch_size = 0
-threads = [8, 16, 32, "max"]
+[[experiment]]
+name = "scaling"
+datasets = ["human-500-5000", "human-10000-30000-q40"]
+modes = ["local", "global"]
+gaps = ["linear", "affine"]
+threads = [1, 2, 4, 8, 16, 32, 64]
+stages = ["score"]
+repeat = 3
 
-[alts]
-inputs = ["human-500-5000", "human-10000-30000"]
-threads = [1, "max"]
+[[experiment]]
+name = "scaling-reads"
+datasets = ["reads-short"]
+modes = ["query-fixed"]
+gaps = ["linear", "affine"]
+threads = [1, 2, 4, 8, 16, 32, 64]
+stages = ["score"]
+
+[[experiment]]
+name = "sockets"
+datasets = ["human-500-5000"]
+modes = ["local"]
+gaps = ["linear"]
+threads = [16, 32]
+cpusets = ["0-31", "0-15,32-47"]
+stages = ["score"]
+
+[[experiment]]
+name = "weak"
+datasets = ["human-500-70000"]
+modes = ["local"]
+gaps = ["linear"]
+threads = [1, 2, 4, 8, 16, 32, 64]
+queries_per_thread = 4
+stages = ["score"]
+repeat = 3
+
+[[experiment]]
+name = "headline"
+datasets = ["human-50000-70000-q100", "human-10000-30000"]
+modes = ["local", "global"]
+gaps = ["linear", "affine"]
+threads = [64]
+stages = ["score", "paf"]
+repeat = 3
+
+[[experiment]]
+name = "formats"
+datasets = ["human-500-5000"]
+modes = ["local"]
+gaps = ["linear", "affine"]
+threads = [64]
+stages = ["score", "paf", "sam", "bam", "blast-xml", "emboss-pair"]
+
+[[experiment]]
+name = "caf"
+datasets = ["short-many", "medium-uniform"]
+modes = ["local", "global"]
+gaps = ["linear", "affine"]
+threads = [1, 2, 4, 8, 16, 32, 64]
+batch = [0, 1, 4, 16, 64]
+stages = ["score"]
+
+[[experiment]]
+name = "memory"
+datasets = ["tiny-many", "short-many", "medium-uniform", "uniform-2048", "uniform-4096", "long-uniform", "reads-long"]
+modes = ["local"]
+gaps = ["linear"]
+threads = [64]
+stages = ["score", "paf"]
+
+[[experiment]]
+name = "tools"
+datasets = ["human-500-5000", "human-10000-30000-q40"]
+modes = ["local"]
+gaps = ["linear", "affine"]
+threads = [1, 32, 64]
+stages = ["paf"]
 tools = ["actoralign", "sw-actors", "parasail", "seqan", "swipe", "blast"]
+repeat = 3

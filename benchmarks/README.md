@@ -1,260 +1,119 @@
 # Benchmarks
 
-Use these instructions on a Linux x86-64 host.
-The user must have access to the Docker daemon.
+`PLAN.md` says what is measured and why. This file says how to run it. Everything is driven by
+`benchmark.py` (Python standard library only; `plots.py` needs matplotlib) and writes CSV files
+under `benchmark-results/`.
 
-## Get the source
+| Command | Boundary | Writes |
+| --- | --- | --- |
+| `benchmark.py kernels` | in-process kernels and competitor libraries, one pinned core | `kernels.csv` |
+| `benchmark.py executors` | in-process direct loop and thread pool over the production plan | `kernels.csv` (suite `executors`) |
+| `benchmark.py run` | fresh `actoralign` and competitor processes | `runs.csv`, `status.json` |
+| `benchmark.py counters` | host `perf stat` attached to a kernel case | `counters.csv` |
+| `benchmark.py summary` | medians, spread, speedup, efficiency | `summary.csv`, `kernels_summary.csv` |
+| `asm.py` | inner-loop listings and llvm-mca models | `loops/loops.csv`, `loops/*.s`, `loops/*.mca` |
+| `plots.py` | figures and one CSV per figure | `figures/` |
 
-Use these commands for a new checkout:
+## Build
 
-```sh
-cd ~
-git clone --branch main https://github.com/fahim-hamid/actoralign.git
-cd actoralign
-```
-
-Use these commands to update an existing checkout:
-
-```sh
-cd ~/actoralign
-git status --short
-git pull --ff-only origin main
-```
-
-Resolve local changes before you pull.
-Do not update the source during a benchmark run.
-
-## Configure the runs
-
-Edit `benchmarks/benchmark.toml` before you build the image.
-A host-file change has no effect until you build the image again.
-
-Each `[[main]]` table defines one ActorAlign workload.
-ActorAlign aligns each FASTA file against itself.
-
-```toml
-[[main]]
-name = "human-500-5000"
-fasta = "dataset/human/human_genes_500_5000.fasta"
-batch_size = 0
-threads = [1, 2, 4, 8, 16, 32, "max"]
-```
-
-Use these fields in each `[[main]]` table:
-
-| Field | Required value |
-| --- | --- |
-| `name` | A unique workload name. |
-| `fasta` | A FASTA path relative to the repository root. |
-| `batch_size` | `0` for automatic batching, or a positive maximum batch size. |
-| `threads` | A nonempty list of positive integers or `"max"`. |
-
-`"max"` uses all CPUs that are available to the container.
-The runner skips a thread count that is larger than the available CPU count.
-
-The `[alts]` table defines the alternative-tool workloads.
-
-```toml
-[alts]
-inputs = ["human-500-5000", "human-10000-30000"]
-threads = [1, "max"]
-tools = ["actoralign", "sw-actors", "parasail", "seqan", "swipe", "blast"]
-```
-
-Use these fields in the `[alts]` table:
-
-| Field | Required value |
-| --- | --- |
-| `inputs` | A list of names from the `[[main]]` tables. |
-| `threads` | A nonempty list of positive integers or `"max"`. |
-| `tools` | A list of supported tool names. |
-
-The supported tool names are `actoralign`, `sw-actors`, `parasail`, `seqan`, `swipe`, and `blast`.
-The kernel suite uses the fixed data and settings in `benchmark.py`.
-The TOML file does not configure the kernel suite.
-
-## Build the image
-
-Run this command from the repository root:
+Linux x86-64 with Docker. The image holds the compiler, the competitor tools and libraries, and
+both ActorAlign binaries.
 
 ```sh
 docker build -f benchmarks/Dockerfile -t actoralign-bench .
 ```
 
-Run this command to inspect the complete plan:
+Without Docker, configure with `-DACTORALIGN_BUILD_BENCHMARKS=ON` and build `actoralign`,
+`actoralign-bench` and `actoralign-executors`. ksw2, SSW, Opal and WFA2-lib are fetched at
+configure time; parasail is used when `parasail.h` and `libparasail` are installed. The script
+looks for binaries in `build-bench/` and `build/`, or in `ACTORALIGN_BINARY`, `ACTORALIGN_BENCH`
+and `ACTORALIGN_EXECUTORS`.
+
+Regenerate the synthetic inputs with `python3 dataset/kernels/generate.py` (`--check` verifies).
+
+## Validation gate
+
+Every kernel, width and competitor library is compared against a reference kernel of another
+layout at 32 bits (interseq checks striped, striped checks everything else) before timing:
 
 ```sh
-docker run --rm actoralign-bench plan all
+build-bench/actoralign-bench --validate=all          # every case, slow
+build-bench/actoralign-bench --validate='^uniform_2048/'
+python3 benchmarks/benchmark.py kernels --validate '^uniform_2048/' --filter '^uniform_2048/'
 ```
 
-Replace `all` with `main`, `kernel`, or `alts` to inspect one suite.
+ActorAlign kernels must match score and endpoints; libraries must match the score. A failure
+exits nonzero and prints the first mismatching pairs.
 
-## Start the benchmarks
-
-Create a named container:
+## Kernel suites
 
 ```sh
-docker create \
-  --name actoralign-bench-run \
-  -e PYTHONUNBUFFERED=1 \
-  actoralign-bench run all
+python3 benchmarks/benchmark.py kernels --cpu 8 --filter '^uniform_2048/(local|global)/'
+python3 benchmarks/benchmark.py executors --filter '^short_many/local/linear/'
+build-bench/actoralign-bench --list=1                # every kernel case name
 ```
 
-Start the container in the background:
+Kernel case names are `dataset/mode/gaps/kernel/width/batchN[/trace]`: width `auto` is the
+production path, `i16` and `i32` force a score width, `lib` marks a competitor library, `batchN`
+is the batch limit (0 automatic) and `/trace` adds traceback for every pair. Executor case names
+are `dataset/mode/gaps/{direct|pool}/tN/batchN`. The filter is a regular expression over the
+name. Each repetition becomes one row of `kernels.csv`; GCUPS is DP cells per second.
+
+## Process runs
+
+`benchmark.toml` holds the datasets and the experiment table. Run everything, or named
+experiments:
 
 ```sh
+python3 benchmarks/benchmark.py run --plan                    # list without running
+python3 benchmarks/benchmark.py run scaling formats
+python3 benchmarks/benchmark.py run tools --only human-500-5000 --repeat 3
+```
+
+Each configuration runs one warm-up and `repeat` timed trials (default 5) as fresh processes.
+Every trial is appended to `runs.csv` with wall time, CPU time, peak RSS and GCUPS. A rerun
+skips configurations that already have enough successful trials; `--force` repeats them.
+
+The runner prints one line per configuration with the exact command, then a status line (TTY)
+or a heartbeat every 30 s (logs) with elapsed time, child CPU seconds, resident set, the
+estimated run time and the estimated time remaining. A child whose CPU time stops advancing for
+60 s is marked `STALLED`; after max(10 min, 20x estimate) it is killed and recorded as failed.
+`status.json` is rewritten every second:
+
+```sh
+docker exec actoralign-bench-run python3 benchmarks/benchmark.py status
+```
+
+## Counters and loops
+
+`counters` needs host `perf` and attaches to the bench process, which may run in a container:
+
+```sh
+python3 benchmarks/benchmark.py counters --container aa-bench --cpu 8 --filter '^uniform_2048/local/linear/.*/auto/batch0$'
+python3 benchmarks/asm.py --binary build-bench/actoralign-bench           # N_AVX2 loops, znver3 model
+```
+
+## Summary and figures
+
+```sh
+python3 benchmarks/benchmark.py summary
+python3 benchmarks/plots.py
+```
+
+`summary.csv` has one row per configuration with median, min and max wall time, GCUPS, CPU
+seconds, peak RSS, speedup over the one-thread row and parallel efficiency. `plots.py` writes
+`figures/figN_*.pdf` and the matching `.csv` with exactly the plotted numbers.
+
+## Docker on Richardson
+
+```sh
+docker create --name actoralign-bench-run --cpuset-cpus 0-63 -e PYTHONUNBUFFERED=1 actoralign-bench run
 docker start actoralign-bench-run
-```
-
-The container continues to run after the SSH connection closes.
-Do not use `--rm` for a benchmark container.
-The container stores all completed results.
-
-Replace `run all` in the create command with one of these commands:
-
-```text
-run main
-run kernel
-run alts
-```
-
-Use a different container name for each concurrent run.
-Do not run concurrent benchmarks on the same host for paper measurements.
-
-## Check the progress
-
-Show the container state:
-
-```sh
-docker ps -a --filter name=actoralign-bench-run
-```
-
-Show the last 50 log lines:
-
-```sh
-docker logs --tail 50 actoralign-bench-run
-```
-
-Follow new log lines:
-
-```sh
 docker logs --tail 50 --follow actoralign-bench-run
+docker exec actoralign-bench-run python3 benchmarks/benchmark.py status
+mkdir -p benchmark-results && docker cp actoralign-bench-run:/opt/actoralign/benchmark-results/. benchmark-results/
 ```
 
-Use `Ctrl-C` to stop the log view.
-This action does not stop the benchmark.
-Other users in the Docker group can use the same log commands.
-
-Show the exit state:
-
-```sh
-docker inspect --format '{{.State.Status}} {{.State.ExitCode}}' actoralign-bench-run
-```
-
-An exit code of `0` shows a successful run.
-
-## Stop and resume the benchmarks
-
-Use this command for a safe pause:
-
-```sh
-docker stop --timeout 30 actoralign-bench-run
-```
-
-The stop command interrupts the active case.
-The completed cases remain in the container.
-
-Use this command to resume the run:
-
-```sh
-docker start actoralign-bench-run
-```
-
-The runner skips each completed case.
-The runner repeats the interrupted case.
-
-Do not use `docker pause` during a benchmark.
-A paused interval can increase the measured wall time.
-
-## Run selected cases
-
-Use `--only` with a case-label substring:
-
-```sh
-docker create \
-  --name actoralign-kernel-run \
-  -e PYTHONUNBUFFERED=1 \
-  actoralign-bench run kernel --only medium_uniform/interseq
-docker start actoralign-kernel-run
-```
-
-The match is not case-sensitive.
-Multiple `--only` options select the union of all matches.
-
-Use `--force` to repeat and replace completed matching cases:
-
-```sh
-docker create \
-  --name actoralign-forced-run \
-  -e PYTHONUNBUFFERED=1 \
-  actoralign-bench run kernel --only medium_uniform/interseq --force
-docker start actoralign-forced-run
-```
-
-## Copy the results
-
-The runner writes a result after each completed case.
-The runner writes the CSV files after the selected suite completes.
-
-Copy all results to the checkout:
-
-```sh
-mkdir -p benchmark-results
-docker cp actoralign-bench-run:/opt/actoralign/benchmark-results/. benchmark-results/
-```
-
-Use `docker cp` on Richardson.
-Do not bind mount a Richardson home directory into the container.
-The Richardson Docker daemon cannot access that filesystem through a bind mount.
-
-The result directory contains these files:
-
-| Path | Contents |
-| --- | --- |
-| `benchmark-results/metadata.json` | Machine, compiler, tool, source, and configuration data. |
-| `benchmark-results/**/result.json` | The result for one completed case. |
-| `benchmark-results/**/stdout.log` | Standard output from one case. |
-| `benchmark-results/**/stderr.log` | Standard error from one case. |
-| `benchmark-results/csv/all.csv` | All completed results. |
-| `benchmark-results/csv/<dataset>.csv` | Completed results for one dataset. |
-
-## Start a new run
-
-Copy the required results before you remove the old container.
-The remove command deletes results that remain only in the container.
-
-Remove the old container:
-
-```sh
-docker rm actoralign-bench-run
-```
-
-Create and start a new container:
-
-```sh
-docker create \
-  --name actoralign-bench-run \
-  -e PYTHONUNBUFFERED=1 \
-  actoralign-bench run all
-docker start actoralign-bench-run
-```
-
-## Remove all benchmark Docker data
-
-Copy the required results first.
-
-```sh
-docker stop --timeout 30 actoralign-bench-run
-docker rm actoralign-bench-run
-docker image rm actoralign-bench
-```
+Richardson's physical cores are CPUs 0-63 (SMT siblings 64-127 are never used). Run the kernel
+suite in its own container pinned to one core, never two benchmark containers at once. Stop with
+`docker stop --timeout 30`, resume with `docker start`; do not use `--rm` or `docker pause`.

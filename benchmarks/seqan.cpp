@@ -39,7 +39,7 @@ struct Record {
 };
 
 [[noreturn]] void usage() {
-  std::cerr << "usage: seqan-bench --query FILE --target FILE --output FILE --threads N\n";
+  std::cerr << "usage: seqan-bench --query FILE --target FILE --output FILE --threads N [--gap-open O --gap-extend E]\n";
   std::exit(2);
 }
 
@@ -64,6 +64,8 @@ int main(int argc, char **argv) {
   std::filesystem::path target_path;
   std::filesystem::path output_path;
   std::uint32_t threads = 1;
+  int gap_open = 0;
+  int gap_extend = -2;
   for (int index = 1; index < argc; ++index) {
     const std::string_view option = argv[index];
     if (index + 1 >= argc) {
@@ -75,6 +77,10 @@ int main(int argc, char **argv) {
       target_path = argv[++index];
     } else if (option == "--output") {
       output_path = argv[++index];
+    } else if (option == "--gap-open") {
+      gap_open = std::atoi(argv[++index]);
+    } else if (option == "--gap-extend") {
+      gap_extend = std::atoi(argv[++index]);
     } else if (option == "--threads") {
       const std::string_view value = argv[++index];
       const auto parsed = std::from_chars(value.data(), value.data() + value.size(), threads);
@@ -109,8 +115,8 @@ int main(int argc, char **argv) {
       seqan3::align_cfg::method_local{} |
       seqan3::align_cfg::scoring_scheme{
           seqan3::nucleotide_scoring_scheme{seqan3::match_score{2}, seqan3::mismatch_score{-1}}} |
-      seqan3::align_cfg::gap_cost_affine{seqan3::align_cfg::open_score{0},
-                                         seqan3::align_cfg::extension_score{-2}} |
+      seqan3::align_cfg::gap_cost_affine{seqan3::align_cfg::open_score{gap_open},
+                                         seqan3::align_cfg::extension_score{gap_extend}} |
       seqan3::align_cfg::output_score{} | seqan3::align_cfg::output_alignment{} |
       seqan3::align_cfg::output_begin_position{} | seqan3::align_cfg::output_end_position{} |
       seqan3::align_cfg::vectorised{} | seqan3::align_cfg::parallel{threads} |

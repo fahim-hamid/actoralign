@@ -1,4 +1,4 @@
-"""Check pipeline ordering and all serializers; optionally compare a pre-refactor binary."""
+"""End-to-end checks of every format and mode across kernels, threads and batch sizes."""
 import argparse
 from pathlib import Path
 import random
@@ -8,61 +8,82 @@ import tempfile
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('executable', type=Path)
-parser.add_argument('--baseline', type=Path)
 parser.add_argument('--workdir', type=Path, required=True)
 args = parser.parse_args()
 args.workdir.mkdir(parents=True, exist_ok=True)
-root = Path(tempfile.mkdtemp(prefix='pipeline-', dir=args.workdir))
+root = Path(tempfile.mkdtemp(prefix='runtime-', dir=args.workdir))
 exe = args.executable.resolve()
-reference = (args.baseline or args.executable).resolve()
 rng = random.Random(1943)
 formats = ['sam', 'paf', 'psl', 'blast-tabular', 'blast-pairwise', 'blast-xml',
            'blast-json', 'exonerate-cigar', 'exonerate-vulgar', 'emboss-pair']
-query = root/'query.fa'
-target = root/'target.fa'
+modes = ['local', 'global', 'overlap', 'query-fixed', 'target-fixed']
+kernels = ['automatic', 'interseq', 'antidiagonal', 'striped', 'scan']
+query = root / 'query.fa'
+target = root / 'target.fa'
 comparisons = 0
 
-def run(binary, output, fmt, extra=(), succeeds=True):
-    cmd = [str(binary), '--query', str(query), '--target', str(target),
+
+def run(output, fmt, extra=(), expect_success=True):
+    cmd = [str(exe), '--query', str(query), '--target', str(target),
            '--output', str(output), '--output-format', fmt, *extra]
-    r = subprocess.run(cmd, capture_output=True, timeout=30)
-    if succeeds is not None and (r.returncode == 0) != succeeds:
-        raise RuntimeError(f'{cmd}: exit {r.returncode}\n{r.stderr.decode()}')
-    return r
+    result = subprocess.run(cmd, capture_output=True, timeout=60)
+    if (result.returncode == 0) != expect_success:
+        raise RuntimeError(f'{cmd}: exit {result.returncode}\n{result.stderr.decode()}')
+    return result
 
-for case in ['ordinary', 'empty-query', 'empty-target', 'empty-records', 'no-hits']:
-    query.write_text(''.join(f'>q{i} description\n' + ''.join(rng.choice('ACGTRYSWKMBDHVN')
-        for _ in range(i * 9)) + '\n' for i in range(6)))
-    target.write_text(''.join(f'>t{i}\n' + ''.join(rng.choice('ACGTRYSWKMBDHVN')
-        for _ in range(i * 5 + 1)) + '\n' for i in range(37)))
-    if case == 'empty-query': query.write_text('')
-    if case == 'empty-target': target.write_text('')
-    if case == 'empty-records': query.write_text('>q0\n>q1\n'); target.write_text('>t0\n')
-    extra = ['--score-threshold', '100000'] if case == 'no-hits' else []
+
+def random_fasta(prefix, count, length):
+    return ''.join(f'>{prefix}{i} description\n' + ''.join(rng.choice('ACGTRYSWKMBDHVN')
+                   for _ in range(length(i))) + '\n' for i in range(count))
+
+
+def compare(label, mode, fmt, extra):
+    global comparisons
+    expected, actual = root / 'expected', root / 'actual'
+    run(expected, fmt, ['--mode', mode, '--kernel', 'striped', '--threads', '1', *extra])
+    for limit in [0, 1, 7]:
+        run(actual, fmt, ['--mode', mode, '--threads', '4', '--max-batch-size', str(limit), *extra])
+        assert expected.read_bytes() == actual.read_bytes(), (label, mode, fmt, limit)
+        comparisons += 1
+
+
+query.write_text(random_fasta('q', 6, lambda i: i * 9 + 1))
+target.write_text(random_fasta('t', 37, lambda i: i * 5 + 1))
+for mode in modes:
     for fmt in formats:
-        expected = root/'expected'
-        actual = root/'actual'
-        ref = run(reference, expected, fmt, ['--kernel', 'scalar', '--threads', '1', *extra], succeeds=None)
-        for limit in [0, 1, 7]:
-            run(exe, actual, fmt, ['--threads', '4', '--max-batch-size', str(limit), *extra],
-                succeeds=ref.returncode == 0)
-            if ref.returncode == 0 and expected.read_bytes() != actual.read_bytes():
-                raise AssertionError((case, fmt, limit, root))
-            comparisons += 1
+        compare('ordinary', mode, fmt, [])
+    for kernel in kernels:
+        expected, actual = root / 'expected', root / 'actual'
+        reference = 'interseq' if kernel == 'striped' else 'striped'
+        run(expected, 'paf', ['--mode', mode, '--kernel', reference, '--threads', '1'])
+        run(actual, 'paf', ['--mode', mode, '--kernel', kernel, '--threads', '3'])
+        assert expected.read_bytes() == actual.read_bytes(), (mode, kernel)
+        comparisons += 1
     for fmt in ['bam', 'cram']:
-        ref = run(reference, root/f'{case}-reference.{fmt}', fmt, extra, succeeds=None)
-        run(exe, root/f'{case}.{fmt}', fmt, ['--threads', '4', *extra], succeeds=ref.returncode == 0)
+        (root / 'target.fa.fai').write_text(''.join(
+            f't{i}\t{i * 5 + 1}\t0\t60\t61\n' for i in range(37)))
+        run(root / f'{mode}.{fmt}', fmt, ['--mode', mode, '--threads', '4'])
+compare('no-hits', 'local', 'paf', ['--score-threshold', '100000'])
+assert (root / 'actual').read_bytes() == b''
 
-# Invalid data must fail before opening output, with the input path in the error.
-query.write_bytes(b'>invalid\nAC\x00GT\n')
-target.write_text('>target\nACGT\n')
-output = root/'must-not-exist.paf'
-r = run(exe, output, 'paf', succeeds=False)
-assert not output.exists() and str(query).encode() in r.stderr
+for text, label in [('', 'empty file'), ('>q0\n>q1\n', 'empty records'),
+                    ('>q\nAC\x00GT\n', 'invalid base'), ('ACGT\n', 'missing header')]:
+    query.write_bytes(text.encode())
+    target.write_text('>target\nACGT\n')
+    output = root / 'must-not-exist.paf'
+    result = run(output, 'paf', expect_success=False)
+    assert not output.exists() and str(query).encode() in result.stderr, label
+
 query.write_text('>query\nACGT\n')
-run(exe, root/'missing-directory/output.paf', 'paf', succeeds=False)
-r = run(exe, '-', 'paf', ['--threads', '4'])
-run(exe, root/'stdout.paf', 'paf', ['--threads', '4'])
-assert r.stdout == (root/'stdout.paf').read_bytes()
-print(f'{comparisons} output/status comparisons, 10 BAM/CRAM runs, input/output errors and stdout passed')
+target.write_text('>target\nACGT\n')
+for flags in [['--match', '0'], ['--mismatch', '1'], ['--gap-open', '-1', '--gap-extend', '-5'],
+              ['--gap', '0'], ['--mode', 'semi']]:
+    output = root / 'must-not-exist.paf'
+    run(output, 'paf', flags, expect_success=False)
+    assert not output.exists(), flags
+run(root / 'missing-directory/output.paf', 'paf', expect_success=False)
+result = run('-', 'paf', ['--threads', '4'])
+run(root / 'stdout.paf', 'paf', ['--threads', '4'])
+assert result.stdout == (root / 'stdout.paf').read_bytes()
+print(f'{comparisons} output comparisons, BAM/CRAM runs, input and option errors, stdout passed')
 shutil.rmtree(root)

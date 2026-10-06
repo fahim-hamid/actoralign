@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.24)
+cmake_minimum_required(VERSION 3.28)
 
 project(actoralign LANGUAGES C CXX)
 
@@ -45,48 +45,51 @@ if(NOT CAF_FOUND)
 endif()
 
 add_library(actoralign_core
-  src/instrument.cpp
-  src/input/input.cpp
-  src/os/os.cpp
-  src/align/align.cpp
-  src/align/batch.cpp
-  src/align/traceback/traceback.cpp
-  src/align/kernels/antidiagonal.cpp
-  src/align/kernels/interseq.cpp
-  src/align/kernels/scalar.cpp
-  src/align/kernels/scan.cpp
-  src/align/kernels/striped.cpp
-  src/runtime/runtime.cpp
-  src/output/blast.cpp
-  src/output/emboss.cpp
-  src/output/exonerate.cpp
-  src/output/output.cpp
-  src/output/paf.cpp
-  src/output/psl.cpp
-  src/output/sam.cpp
-  src/output/text.cpp
+  src/base.cpp
+  src/seq.cpp
+  src/align.cpp
+  src/simd.cpp
+  src/out.cpp
+  src/run.cpp
 )
 
 target_compile_features(actoralign_core PUBLIC cxx_std_23)
 target_link_libraries(actoralign_core PRIVATE hwy CAF::core HTSlib::HTSlib)
 target_include_directories(actoralign_core PUBLIC src/)
 
-add_executable(actoralign src/cli.cpp)
+add_executable(actoralign src/main.cpp)
 target_link_libraries(actoralign PRIVATE actoralign_core CLI11::CLI11)
+
+option(ACTORALIGN_BUILD_BENCHMARKS "Build the Google Benchmark kernel suite" OFF)
+if(ACTORALIGN_BUILD_BENCHMARKS)
+  set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+  set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    benchmark
+    GIT_REPOSITORY https://github.com/google/benchmark.git
+    GIT_TAG v1.9.1
+    GIT_SHALLOW TRUE
+  )
+  FetchContent_MakeAvailable(benchmark)
+  include(cmake/benchlibs.cmake)
+  add_executable(actoralign-bench benchmarks/kernels.cpp benchmarks/libs.cpp ${BENCHLIB_SOURCES})
+  target_link_libraries(actoralign-bench PRIVATE actoralign_core benchmark::benchmark ${BENCHLIB_LIBRARIES})
+  target_include_directories(actoralign-bench PRIVATE ${BENCHLIB_INCLUDES})
+  target_compile_definitions(actoralign-bench PRIVATE ${BENCHLIB_DEFINITIONS})
+  add_executable(actoralign-executors benchmarks/executors.cpp)
+  target_link_libraries(actoralign-executors PRIVATE actoralign_core benchmark::benchmark)
+endif()
 
 include(CTest)
 if(BUILD_TESTING)
-  add_executable(actoralign-kernel-tests tests/align-kernels.cpp)
-  target_link_libraries(actoralign-kernel-tests PRIVATE actoralign_core hwy)
-  add_test(NAME alignment-kernels COMMAND actoralign-kernel-tests)
-  add_executable(actoralign-pipeline-tests tests/pipeline.cpp)
-  target_link_libraries(actoralign-pipeline-tests PRIVATE actoralign_core)
-  add_test(NAME alignment-pipeline COMMAND actoralign-pipeline-tests)
+  add_executable(actoralign-tests tests/tests.cpp)
+  target_link_libraries(actoralign-tests PRIVATE actoralign_core hwy)
+  add_test(NAME unit COMMAND actoralign-tests)
   find_package(Python3 QUIET COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
-    add_test(NAME alignment-runtime
+    add_test(NAME end-to-end
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime.py"
               $<TARGET_FILE:actoralign> --workdir "${CMAKE_CURRENT_BINARY_DIR}/test-output")
-    set_tests_properties(alignment-runtime PROPERTIES TIMEOUT 120)
+    set_tests_properties(end-to-end PROPERTIES TIMEOUT 120)
   endif()
 endif()
