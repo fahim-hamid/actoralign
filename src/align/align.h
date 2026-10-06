@@ -178,11 +178,45 @@ struct Alignment {
   usize cigar_count;
 };
 
+// {} means no alignment: empty input or a scoring scheme unsupported by the kernel.
+// Kernels write every requested slot and never fall back to the scalar algorithm.
 struct AlignmentScore {
   u32 query_end;
   u32 target_end;
   i32 score;
 };
+
+struct TargetAlignment {
+  SequenceId target;
+  Alignment alignment;
+};
+
+struct AlignmentResult {
+  std::vector<TargetAlignment> alignments;
+  std::vector<CigarOp> cigar_ops;
+};
+
+struct Batch {
+  SequenceId query;
+  AlignmentKernel kernel;
+  usize target_begin;
+  usize target_end;
+};
+
+struct BatchPlan {
+  std::vector<SequenceId> target_order;
+  std::vector<Batch> batches;
+  std::vector<usize> query_offsets{0};
+};
+
+[[nodiscard]] BatchPlan make_batches(const SequenceStore &queries,
+                                     const SequenceStore &targets,
+                                     const ScoreScheme &scoring,
+                                     AlignConfig config,
+                                     usize max_batch_size);
+
+// Consumes batches from one query, with at most one alignment per target.
+[[nodiscard]] AlignmentResult merge_batches(std::span<AlignmentResult> batches);
 
 void score_batch(AlignmentKernel kernel,
                  SequenceView query,
@@ -198,5 +232,13 @@ void score_batch(AlignmentKernel kernel,
                                   AlignmentMode mode) noexcept;
 
 [[nodiscard]] usize interseq_batch_size(bool use_i16) noexcept;
+
+// Shared policy for direct scoring and the runtime's length-sorted batches.
+[[nodiscard]] AlignmentKernel select_kernel(usize query_length,
+                                            usize target_count,
+                                            usize target_extent,
+                                            double target_bases,
+                                            const ScoreScheme &scoring,
+                                            AlignmentMode mode) noexcept;
 
 } // namespace actoralign

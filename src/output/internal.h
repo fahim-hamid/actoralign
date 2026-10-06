@@ -98,7 +98,7 @@ struct SamWriter {
                                                SequenceId id,
                                                std::string_view fallback);
 [[nodiscard]] char base_character(Base base);
-[[nodiscard]] std::span<const CigarOp> cigar_for(const QueryResult &result,
+[[nodiscard]] std::span<const CigarOp> cigar_for(const AlignmentResult &result,
                                                  const Alignment &alignment);
 [[nodiscard]] AlignmentStats alignment_stats(const Alignment &alignment,
                                              std::span<const CigarOp> cigar);
@@ -115,33 +115,38 @@ struct SamWriter {
                                                                  const Context &);
 [[nodiscard]] std::expected<void, std::string> write(BlastWriter &,
                                                      const Context &,
-                                                     const QueryResult &);
+                                                     SequenceId,
+                                                     const AlignmentResult &);
 [[nodiscard]] std::expected<void, std::string> finish(BlastWriter &);
 
 [[nodiscard]] std::expected<EmbossWriter, std::string> open_emboss(const Config &);
 [[nodiscard]] std::expected<void, std::string> write(EmbossWriter &,
                                                      const Context &,
-                                                     const QueryResult &);
+                                                     SequenceId,
+                                                     const AlignmentResult &);
 [[nodiscard]] std::expected<void, std::string> finish(EmbossWriter &);
 
 [[nodiscard]] std::expected<ExonerateWriter, std::string> open_exonerate(const Config &, Format);
 [[nodiscard]] std::expected<void, std::string> write(ExonerateWriter &,
                                                      const Context &,
-                                                     const QueryResult &);
+                                                     SequenceId,
+                                                     const AlignmentResult &);
 [[nodiscard]] std::expected<void, std::string> finish(ExonerateWriter &);
 
 [[nodiscard]] std::expected<PafWriter, std::string> open_paf(const Config &);
-[[nodiscard]] std::string encode_paf(const Context &, const QueryResult &);
+[[nodiscard]] std::string encode_paf(const Context &, SequenceId, const AlignmentResult &);
 [[nodiscard]] std::expected<void, std::string> write(PafWriter &, std::string_view);
 [[nodiscard]] std::expected<void, std::string> write(PafWriter &,
                                                      const Context &,
-                                                     const QueryResult &);
+                                                     SequenceId,
+                                                     const AlignmentResult &);
 [[nodiscard]] std::expected<void, std::string> finish(PafWriter &);
 
 [[nodiscard]] std::expected<PslWriter, std::string> open_psl(const Config &);
 [[nodiscard]] std::expected<void, std::string> write(PslWriter &,
                                                      const Context &,
-                                                     const QueryResult &);
+                                                     SequenceId,
+                                                     const AlignmentResult &);
 [[nodiscard]] std::expected<void, std::string> finish(PslWriter &);
 
 [[nodiscard]] std::expected<SamWriter, std::string> open_sam(const Config &,
@@ -149,7 +154,8 @@ struct SamWriter {
                                                              const Context &);
 [[nodiscard]] std::expected<void, std::string> write(SamWriter &,
                                                      const Context &,
-                                                     const QueryResult &);
+                                                     SequenceId,
+                                                     const AlignmentResult &);
 [[nodiscard]] std::expected<void, std::string> finish(SamWriter &);
 
 } // namespace actoralign::output

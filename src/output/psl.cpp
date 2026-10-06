@@ -12,7 +12,8 @@ std::expected<PslWriter, std::string> open_psl(const Config &config) {
 
 std::expected<void, std::string> write(PslWriter &writer,
                                        const Context &context,
-                                       const QueryResult &result) {
+                                       SequenceId query_id,
+                                       const AlignmentResult &result) {
   for (const TargetAlignment &target : result.alignments) {
     const auto cigar = cigar_for(result, target.alignment);
     const auto stats = alignment_stats(target.alignment, cigar);
@@ -20,8 +21,8 @@ std::expected<void, std::string> write(PslWriter &writer,
     text_stream(writer.output) << stats.matches << '\t' << stats.mismatches << "\t0\t0\t"
                                << stats.target_gap_opens << '\t' << stats.target_gap_bases << '\t'
                                << stats.query_gap_opens << '\t' << stats.query_gap_bases << "\t+\t"
-                               << sequence_name(context.queries, result.query, "query_") << '\t'
-                               << context.queries.sequence(result.query).size() << '\t'
+                               << sequence_name(context.queries, query_id, "query_") << '\t'
+                               << context.queries.sequence(query_id).size() << '\t'
                                << target.alignment.query_begin << '\t' << target.alignment.query_end
                                << '\t' << sequence_name(context.targets, target.target, "target_")
                                << '\t' << context.targets.sequence(target.target).size() << '\t'

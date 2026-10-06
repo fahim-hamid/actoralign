@@ -16,151 +16,63 @@ HWY_BEFORE_NAMESPACE();
 namespace actoralign {
 namespace HWY_NAMESPACE {
 
-template <typename Score>
-struct AntiState {
-  std::span<Score> diagonal_minus_two;
-  std::span<Score> diagonal_minus_one;
-  std::span<Score> diagonal_current;
-  std::span<Score> target_gap_previous;
-  std::span<Score> target_gap_current;
-  std::span<Score> query_gap_previous;
-  std::span<Score> query_gap_current;
-  std::span<u8> query_keys;
-  std::span<u8> reversed_target;
-};
-
-template <typename Score, bool Linear, bool Padded>
-HWY_INLINE typename LaneOps<Score>::V sweep_block(usize query_position,
-                                                  usize reversed_begin,
-                                                  AntiState<Score> &state,
-                                                  const LaneOps<Score> &HWY_RESTRICT ops) noexcept {
-  const auto query = hn::LoadU(ops.d8, state.query_keys.data() + query_position - 1);
-  const auto target = hn::LoadU(ops.d8, state.reversed_target.data() + reversed_begin);
-  const auto substitution =
-      Padded ? ops.padded_substitution(query, target) : ops.substitution(query, target);
-  const auto diagonal =
-      ops.add(hn::LoadU(ops.d, state.diagonal_minus_two.data() + query_position - 1), substitution);
-  typename LaneOps<Score>::V target_gap;
-  typename LaneOps<Score>::V query_gap;
-  if constexpr (Linear) {
-    target_gap =
-        ops.add(hn::LoadU(ops.d, state.diagonal_minus_one.data() + query_position), ops.open);
-    query_gap =
-        ops.add(hn::LoadU(ops.d, state.diagonal_minus_one.data() + query_position - 1), ops.open);
-  } else {
-    target_gap = ops.gap(hn::LoadU(ops.d, state.diagonal_minus_one.data() + query_position),
-                         hn::LoadU(ops.d, state.target_gap_previous.data() + query_position));
-    query_gap = ops.gap(hn::LoadU(ops.d, state.diagonal_minus_one.data() + query_position - 1),
-                        hn::LoadU(ops.d, state.query_gap_previous.data() + query_position - 1));
-    hn::StoreU(target_gap, ops.d, state.target_gap_current.data() + query_position);
-    hn::StoreU(query_gap, ops.d, state.query_gap_current.data() + query_position);
-  }
-  const auto score = ops.restart(hn::Max(diagonal, hn::Max(query_gap, target_gap)));
-  hn::StoreU(score, ops.d, state.diagonal_current.data() + query_position);
-  return score;
-}
-
-template <typename Score, bool Linear>
-HWY_INLINE typename LaneOps<Score>::V sweep_diagonal(usize query_begin,
-                                                     usize query_end,
-                                                     usize diagonal_index,
-                                                     usize target_size,
-                                                     AntiState<Score> &state,
-                                                     const LaneOps<Score> &HWY_RESTRICT
-                                                         ops) noexcept {
-  auto diagonal_best = ops.neg_inf;
-  const usize lanes = hn::Lanes(ops.d);
-  usize query_position = query_begin;
-  for (; query_position + lanes - 1 <= query_end; query_position += lanes) {
-    const usize reversed_begin = target_size - (diagonal_index - query_position);
-    const auto score =
-        sweep_block<Score, Linear, false>(query_position, reversed_begin, state, ops);
-    diagonal_best = hn::Max(diagonal_best, score);
-  }
-  if (query_position <= query_end) {
-    const usize reversed_begin = target_size - (diagonal_index - query_position);
-    const auto score = sweep_block<Score, Linear, true>(query_position, reversed_begin, state, ops);
-    diagonal_best = hn::Max(diagonal_best, score);
-  }
-  return diagonal_best;
-}
-
-template <typename Score>
-HWY_INLINE typename LaneOps<Score>::V sweep_diagonal_dispatch(usize query_begin,
-                                                              usize query_end,
-                                                              usize diagonal_index,
-                                                              usize target_size,
-                                                              AntiState<Score> &state,
-                                                              const LaneOps<Score> &HWY_RESTRICT
-                                                                  ops) noexcept {
-  if (ops.linear_gap) {
-    return sweep_diagonal<Score, true>(
-        query_begin, query_end, diagonal_index, target_size, state, ops);
-  }
-  return sweep_diagonal<Score, false>(
-      query_begin, query_end, diagonal_index, target_size, state, ops);
-}
-
-template <typename Score>
-void antidiagonal_kernel(SequenceView query,
-                         std::span<const SequenceView> targets,
-                         const ScoreScheme &scoring,
-                         std::span<AlignmentScore> output,
-                         AlignmentMode mode,
-                         Arena &arena) {
+template <typename Score, bool Local, bool Linear>
+HWY_NOINLINE void antidiagonal_dp(SequenceView query,
+                                  std::span<const SequenceView> targets,
+                                  const ScoreScheme &scoring,
+                                  std::span<AlignmentScore> output,
+                                  AlignmentMode mode,
+                                  Arena &arena) {
   AA_ASSERT(output.size() >= targets.size(), "output span is too small");
   const ArenaFrame frame(arena);
-  const LaneOps<Score> ops(scoring, mode);
-  const bool local = mode == AlignmentMode::Local;
+  const LaneOps<Score> ops(scoring, Local ? AlignmentMode::Local : mode);
+  const bool track_query_edge = !Local && (mode == AlignmentMode::SemiGlobalQueryFixed ||
+                                           mode == AlignmentMode::SemiGlobalOverlap);
+  const bool track_target_edge = !Local && (mode == AlignmentMode::SemiGlobalTargetFixed ||
+                                            mode == AlignmentMode::SemiGlobalOverlap);
   const usize lanes = hn::Lanes(ops.d);
   const usize score_values = query.size() + lanes + 1;
   usize maximum_target = 0;
   for (const SequenceView target : targets) {
     maximum_target = std::max(maximum_target, target.size());
   }
-  AntiState<Score> state{
-      .diagonal_minus_two = arena.allocate_span<Score>(score_values),
-      .diagonal_minus_one = arena.allocate_span<Score>(score_values),
-      .diagonal_current = arena.allocate_span<Score>(score_values),
-      .target_gap_previous = arena.allocate_span<Score>(ops.linear_gap ? 0 : score_values),
-      .target_gap_current = arena.allocate_span<Score>(ops.linear_gap ? 0 : score_values),
-      .query_gap_previous = arena.allocate_span<Score>(ops.linear_gap ? 0 : score_values),
-      .query_gap_current = arena.allocate_span<Score>(ops.linear_gap ? 0 : score_values),
-      .query_keys = arena.allocate_span<u8>(query.size() + lanes),
-      .reversed_target = arena.allocate_span<u8>(maximum_target + lanes),
-  };
-  std::fill(state.query_keys.begin(), state.query_keys.end(), kernels::kQueryPadKey);
+  auto diagonal_minus_two = arena.allocate_span<Score>(score_values);
+  auto diagonal_minus_one = arena.allocate_span<Score>(score_values);
+  auto diagonal_current = arena.allocate_span<Score>(score_values);
+  auto target_gap_previous = arena.allocate_span<Score>(Linear ? 0 : score_values);
+  auto target_gap_current = arena.allocate_span<Score>(Linear ? 0 : score_values);
+  auto query_gap_previous = arena.allocate_span<Score>(Linear ? 0 : score_values);
+  auto query_gap_current = arena.allocate_span<Score>(Linear ? 0 : score_values);
+  auto query_keys = arena.allocate_span<u8>(query.size() + lanes);
+  auto reversed_target = arena.allocate_span<u8>(maximum_target + lanes);
+  std::fill(query_keys.begin(), query_keys.end(), kernels::kQueryPadKey);
   for (usize index = 0; index < query.size(); ++index) {
-    state.query_keys[index] = kernels::query_key(query[index]);
+    query_keys[index] = kernels::query_key(query[index]);
   }
 
   for (usize target_index = 0; target_index < targets.size(); ++target_index) {
     const SequenceView target = targets[target_index];
     if (target.empty()) {
-      const SequenceView one[] = {target};
-      scalar(query, one, scoring, mode, arena, output.subspan(target_index, 1));
+      output[target_index] = {};
       continue;
     }
-    std::fill(state.reversed_target.begin(), state.reversed_target.end(), kernels::kTargetPadKey);
+    std::fill(reversed_target.begin(), reversed_target.end(), kernels::kTargetPadKey);
     for (usize index = 0; index < target.size(); ++index) {
-      state.reversed_target[index] = kernels::target_key(target[target.size() - 1 - index]);
+      reversed_target[index] = kernels::target_key(target[target.size() - 1 - index]);
     }
-    std::fill(state.diagonal_minus_two.begin(), state.diagonal_minus_two.end(), ops.params.neg_inf);
-    std::fill(state.diagonal_minus_one.begin(), state.diagonal_minus_one.end(), ops.params.neg_inf);
-    std::fill(state.diagonal_current.begin(), state.diagonal_current.end(), ops.params.neg_inf);
-    if (!ops.linear_gap) {
-      std::fill(
-          state.target_gap_previous.begin(), state.target_gap_previous.end(), ops.params.neg_inf);
-      std::fill(
-          state.target_gap_current.begin(), state.target_gap_current.end(), ops.params.neg_inf);
-      std::fill(
-          state.query_gap_previous.begin(), state.query_gap_previous.end(), ops.params.neg_inf);
-      std::fill(state.query_gap_current.begin(), state.query_gap_current.end(), ops.params.neg_inf);
+    std::fill(diagonal_minus_two.begin(), diagonal_minus_two.end(), ops.params.neg_inf);
+    std::fill(diagonal_minus_one.begin(), diagonal_minus_one.end(), ops.params.neg_inf);
+    std::fill(diagonal_current.begin(), diagonal_current.end(), ops.params.neg_inf);
+    if constexpr (!Linear) {
+      std::fill(target_gap_previous.begin(), target_gap_previous.end(), ops.params.neg_inf);
+      std::fill(target_gap_current.begin(), target_gap_current.end(), ops.params.neg_inf);
+      std::fill(query_gap_previous.begin(), query_gap_previous.end(), ops.params.neg_inf);
+      std::fill(query_gap_current.begin(), query_gap_current.end(), ops.params.neg_inf);
     }
 
-    state.diagonal_minus_two[0] = ops.params.origin;
-    state.diagonal_minus_one[0] = ops.params.target_boundary(1);
-    state.diagonal_minus_one[1] = ops.params.query_boundary(1);
+    diagonal_minus_two[0] = ops.params.origin;
+    diagonal_minus_one[0] = ops.params.target_boundary(1);
+    diagonal_minus_one[1] = ops.params.query_boundary(1);
 
     kernels::Endpoint<Score> anywhere{ops.params.origin, 0, 0};
     kernels::Endpoint<Score> query_edge{
@@ -171,26 +83,60 @@ void antidiagonal_kernel(SequenceView query,
     for (usize diagonal_index = 2; diagonal_index <= query.size() + target.size();
          ++diagonal_index) {
       if (diagonal_index <= target.size()) {
-        state.diagonal_current[0] = ops.params.target_boundary(diagonal_index);
-        if (!ops.linear_gap) {
-          state.target_gap_current[0] = ops.params.neg_inf;
-          state.query_gap_current[0] = ops.params.neg_inf;
+        diagonal_current[0] = ops.params.target_boundary(diagonal_index);
+        if constexpr (!Linear) {
+          target_gap_current[0] = ops.params.neg_inf;
+          query_gap_current[0] = ops.params.neg_inf;
         }
       }
       const usize query_begin =
           std::max<usize>(1, diagonal_index > target.size() ? diagonal_index - target.size() : 1);
       const usize query_end = std::min(query.size(), diagonal_index - 1);
-      const auto diagonal_best = sweep_diagonal_dispatch<Score>(
-          query_begin, query_end, diagonal_index, target.size(), state, ops);
+      auto diagonal_best = ops.neg_inf;
+      // Full vectors and the padded tail share the same cell recurrence.
+      const auto sweep = [&]<bool Padded>(usize query_position) HWY_ATTR {
+        const usize reversed_begin = target.size() - (diagonal_index - query_position);
+        const auto q = hn::LoadU(ops.d8, query_keys.data() + query_position - 1);
+        const auto t = hn::LoadU(ops.d8, reversed_target.data() + reversed_begin);
+        const auto substitution = Padded ? ops.padded_substitution(q, t) : ops.substitution(q, t);
+        const auto diagonal =
+            ops.add(hn::LoadU(ops.d, diagonal_minus_two.data() + query_position - 1), substitution);
+        typename LaneOps<Score>::V target_gap;
+        typename LaneOps<Score>::V query_gap;
+        if constexpr (Linear) {
+          target_gap =
+              ops.add(hn::LoadU(ops.d, diagonal_minus_one.data() + query_position), ops.open);
+          query_gap =
+              ops.add(hn::LoadU(ops.d, diagonal_minus_one.data() + query_position - 1), ops.open);
+        } else {
+          target_gap = ops.gap(hn::LoadU(ops.d, diagonal_minus_one.data() + query_position),
+                               hn::LoadU(ops.d, target_gap_previous.data() + query_position));
+          query_gap = ops.gap(hn::LoadU(ops.d, diagonal_minus_one.data() + query_position - 1),
+                              hn::LoadU(ops.d, query_gap_previous.data() + query_position - 1));
+          hn::StoreU(target_gap, ops.d, target_gap_current.data() + query_position);
+          hn::StoreU(query_gap, ops.d, query_gap_current.data() + query_position);
+        }
+        auto score = hn::Max(diagonal, hn::Max(query_gap, target_gap));
+        if constexpr (Local && std::is_same_v<Score, i32>)
+          score = hn::Max(score, ops.restart_floor);
+        hn::StoreU(score, ops.d, diagonal_current.data() + query_position);
+        if constexpr (Local)
+          diagonal_best = hn::Max(diagonal_best, score);
+      };
+      usize query_position = query_begin;
+      for (; query_position + lanes - 1 <= query_end; query_position += lanes)
+        sweep.template operator()<false>(query_position);
+      if (query_position <= query_end)
+        sweep.template operator()<true>(query_position);
       if (diagonal_index <= query.size()) {
-        state.diagonal_current[diagonal_index] = ops.params.query_boundary(diagonal_index);
-        if (!ops.linear_gap) {
-          state.target_gap_current[diagonal_index] = ops.params.neg_inf;
-          state.query_gap_current[diagonal_index] = ops.params.neg_inf;
+        diagonal_current[diagonal_index] = ops.params.query_boundary(diagonal_index);
+        if constexpr (!Linear) {
+          target_gap_current[diagonal_index] = ops.params.neg_inf;
+          query_gap_current[diagonal_index] = ops.params.neg_inf;
         }
       }
 
-      if (local) {
+      if constexpr (Local) {
         if (query_begin <= query_end) {
           const Score maximum = hn::ReduceMax(ops.d, diagonal_best);
           if (maximum >= anywhere.score) {
@@ -198,7 +144,7 @@ void antidiagonal_kernel(SequenceView query,
             usize found_query = std::numeric_limits<usize>::max();
             for (usize position = query_begin; position <= query_end; position += lanes) {
               const auto equal =
-                  hn::Eq(hn::LoadU(ops.d, state.diagonal_current.data() + position), wanted);
+                  hn::Eq(hn::LoadU(ops.d, diagonal_current.data() + position), wanted);
               const intptr_t lane = hn::FindFirstTrue(ops.d, equal);
               if (lane >= 0) {
                 found_query = position + static_cast<usize>(lane);
@@ -215,21 +161,17 @@ void antidiagonal_kernel(SequenceView query,
           }
         }
       }
-      if ((mode == AlignmentMode::SemiGlobalQueryFixed ||
-           mode == AlignmentMode::SemiGlobalOverlap) &&
-          diagonal_index >= query.size() + 1) {
-        const kernels::Endpoint<Score> candidate{state.diagonal_current[query.size()],
+      if (track_query_edge && diagonal_index >= query.size() + 1) {
+        const kernels::Endpoint<Score> candidate{diagonal_current[query.size()],
                                                  static_cast<u32>(query.size()),
                                                  static_cast<u32>(diagonal_index - query.size())};
         if (kernels::better(candidate, query_edge)) {
           query_edge = candidate;
         }
       }
-      if ((mode == AlignmentMode::SemiGlobalTargetFixed ||
-           mode == AlignmentMode::SemiGlobalOverlap) &&
-          diagonal_index >= target.size() + 1) {
+      if (track_target_edge && diagonal_index >= target.size() + 1) {
         const usize query_position = diagonal_index - target.size();
-        const kernels::Endpoint<Score> candidate{state.diagonal_current[query_position],
+        const kernels::Endpoint<Score> candidate{diagonal_current[query_position],
                                                  static_cast<u32>(query_position),
                                                  static_cast<u32>(target.size())};
         if (kernels::better(candidate, target_edge)) {
@@ -237,16 +179,34 @@ void antidiagonal_kernel(SequenceView query,
         }
       }
 
-      std::swap(state.diagonal_minus_two, state.diagonal_minus_one);
-      std::swap(state.diagonal_minus_one, state.diagonal_current);
-      std::swap(state.target_gap_previous, state.target_gap_current);
-      std::swap(state.query_gap_previous, state.query_gap_current);
+      std::swap(diagonal_minus_two, diagonal_minus_one);
+      std::swap(diagonal_minus_one, diagonal_current);
+      std::swap(target_gap_previous, target_gap_current);
+      std::swap(query_gap_previous, query_gap_current);
     }
 
-    const kernels::Endpoint<Score> corner{state.diagonal_minus_one[query.size()],
+    const kernels::Endpoint<Score> corner{diagonal_minus_one[query.size()],
                                           static_cast<u32>(query.size()),
                                           static_cast<u32>(target.size())};
     output[target_index] = kernels::finish(ops.params, anywhere, query_edge, target_edge, corner);
+  }
+}
+
+template <typename Score>
+void antidiagonal_kernel(SequenceView query,
+                         std::span<const SequenceView> targets,
+                         const ScoreScheme &scoring,
+                         std::span<AlignmentScore> output,
+                         AlignmentMode mode,
+                         Arena &arena) {
+  const auto run = [&]<bool Local, bool Linear>() {
+    antidiagonal_dp<Score, Local, Linear>(query, targets, scoring, output, mode, arena);
+  };
+  const bool linear = scoring.gap_open == scoring.gap_extend;
+  if (mode == AlignmentMode::Local) {
+    linear ? run.template operator()<true, true>() : run.template operator()<true, false>();
+  } else {
+    linear ? run.template operator()<false, true>() : run.template operator()<false, false>();
   }
 }
 
@@ -263,13 +223,14 @@ void antidiagonal_width(SequenceView query,
                         AlignmentMode mode,
                         Arena &arena,
                         std::span<AlignmentScore> output) {
-  if (query.empty()) {
-    scalar(query, targets, scoring, mode, arena, output);
-  } else {
-    static_assert(std::is_same_v<Score, i16> || std::is_same_v<Score, i32>);
-    HWY_EXPORT_T(AntidiagonalDispatch, antidiagonal_kernel<Score>);
-    HWY_DYNAMIC_DISPATCH_T(AntidiagonalDispatch)(query, targets, scoring, output, mode, arena);
+  AA_ASSERT(output.size() >= targets.size(), "output span is too small");
+  if (query.empty() || targets.empty()) {
+    std::fill_n(output.begin(), targets.size(), AlignmentScore{});
+    return;
   }
+  static_assert(std::is_same_v<Score, i16> || std::is_same_v<Score, i32>);
+  HWY_EXPORT_T(AntidiagonalDispatch, antidiagonal_kernel<Score>);
+  HWY_DYNAMIC_DISPATCH_T(AntidiagonalDispatch)(query, targets, scoring, output, mode, arena);
 }
 
 void antidiagonal_i16(SequenceView query,

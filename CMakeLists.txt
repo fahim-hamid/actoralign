@@ -49,6 +49,7 @@ add_library(actoralign_core
   src/input/input.cpp
   src/os/os.cpp
   src/align/align.cpp
+  src/align/batch.cpp
   src/align/traceback/traceback.cpp
   src/align/kernels/antidiagonal.cpp
   src/align/kernels/interseq.cpp
@@ -72,3 +73,20 @@ target_include_directories(actoralign_core PUBLIC src/)
 
 add_executable(actoralign src/cli.cpp)
 target_link_libraries(actoralign PRIVATE actoralign_core CLI11::CLI11)
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(actoralign-kernel-tests tests/align-kernels.cpp)
+  target_link_libraries(actoralign-kernel-tests PRIVATE actoralign_core hwy)
+  add_test(NAME alignment-kernels COMMAND actoralign-kernel-tests)
+  add_executable(actoralign-pipeline-tests tests/pipeline.cpp)
+  target_link_libraries(actoralign-pipeline-tests PRIVATE actoralign_core)
+  add_test(NAME alignment-pipeline COMMAND actoralign-pipeline-tests)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME alignment-runtime
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/runtime.py"
+              $<TARGET_FILE:actoralign> --workdir "${CMAKE_CURRENT_BINARY_DIR}/test-output")
+    set_tests_properties(alignment-runtime PROPERTIES TIMEOUT 120)
+  endif()
+endif()

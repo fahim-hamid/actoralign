@@ -13,13 +13,6 @@ namespace {
 using Implementation =
     std::variant<SamWriter, PafWriter, PslWriter, BlastWriter, ExonerateWriter, EmbossWriter>;
 
-std::string lower(std::string value) {
-  std::transform(value.begin(), value.end(), value.begin(), [](unsigned char character) {
-    return static_cast<char>(std::tolower(character));
-  });
-  return value;
-}
-
 } // namespace
 
 struct Writer::State {
@@ -51,7 +44,10 @@ std::expected<Format, std::string> resolve_format(const Config &config) {
   if (config.path == "-") {
     return std::unexpected("--output-format is required when writing to standard output");
   }
-  const std::string path = lower(config.path);
+  std::string path = config.path;
+  std::transform(path.begin(), path.end(), path.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
   constexpr std::pair<std::string_view, Format> suffixes[]{
       {".sam", Format::Sam},
       {".bam", Format::Bam},
@@ -120,23 +116,25 @@ bool can_encode(const Writer &writer) noexcept {
   return writer.state_ && writer.state_->format == Format::Paf;
 }
 
-std::string encode(const Writer &writer, const QueryResult &result) {
+std::string encode(const Writer &writer, SequenceId query, const AlignmentResult &result) {
   AA_TIME(Output);
   AA_ASSERT(can_encode(writer), "output format does not support independent encoding");
-  return encode_paf(writer.state_->context, result);
+  return encode_paf(writer.state_->context, query, result);
 }
 
-std::expected<void, std::string> write(Writer &writer, const QueryResult &result) {
+std::expected<void, std::string> write(Writer &writer,
+                                       SequenceId query,
+                                       const AlignmentResult &result) {
   AA_TIME(Output);
   AA_ASSERT(writer.state_ && !writer.state_->finished, "output writer is closed");
-  AA_ASSERT(result.query.value == writer.state_->next_query,
+  AA_ASSERT(query.value == writer.state_->next_query,
             "query results must be written once in input order");
-  AA_ASSERT(result.query.value < writer.state_->context.queries.size(),
+  AA_ASSERT(query.value < writer.state_->context.queries.size(),
             "query result contains an out-of-bounds sequence id");
 
   const auto written = std::visit(
       [&](auto &implementation) {
-        return write(implementation, writer.state_->context, result);
+        return write(implementation, writer.state_->context, query, result);
       },
       writer.state_->implementation);
   if (written) {

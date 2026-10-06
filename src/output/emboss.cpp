@@ -25,13 +25,14 @@ std::expected<EmbossWriter, std::string> open_emboss(const Config &config) {
 
 std::expected<void, std::string> write(EmbossWriter &writer,
                                        const Context &context,
-                                       const QueryResult &result) {
-  const std::string query_name = sequence_name(context.queries, result.query, "query_");
+                                       SequenceId query_id,
+                                       const AlignmentResult &result) {
+  const std::string query_name = sequence_name(context.queries, query_id, "query_");
   for (const TargetAlignment &target : result.alignments) {
     const Alignment &alignment = target.alignment;
     const auto cigar = cigar_for(result, alignment);
     const auto stats = alignment_stats(alignment, cigar);
-    const auto text = aligned_text(context.queries.sequence(result.query),
+    const auto text = aligned_text(context.queries.sequence(query_id),
                                    context.targets.sequence(target.target),
                                    alignment,
                                    cigar);

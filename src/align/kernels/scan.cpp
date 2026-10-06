@@ -18,145 +18,20 @@ namespace HWY_NAMESPACE {
 
 inline constexpr usize kScanBlockRows = 1024;
 
-template <typename Score>
-struct ScanState {
-  usize lanes;
-  usize segments;
-  std::span<Score> previous;
-  std::span<Score> current;
-  std::span<Score> intermediate;
-  std::span<Score> gap_state;
-};
-
-template <typename Score, bool Linear>
-HWY_INLINE typename LaneOps<Score>::V scan_column(
-    ScanState<Score> &state,
-    const u8 *HWY_RESTRICT query_keys,
-    Score top_left,
-    Score top_query_gap,
-    usize bottom_index,
-    Score *bottom_query_gap,
-    typename LaneOps<Score>::Profile substitution_profile,
-    const LaneOps<Score> &HWY_RESTRICT ops) noexcept {
-  auto diagonal = hn::Slide1Up(
-      ops.d, hn::LoadU(ops.d, state.previous.data() + (state.segments - 1) * state.lanes));
-  diagonal = hn::InsertLane(diagonal, 0, top_left);
-  auto query_gap = hn::InsertLane(ops.neg_inf, 0, top_query_gap);
-  auto score = ops.neg_inf;
-
-  for (usize segment = 0; segment < state.segments; ++segment) {
-    const usize offset = segment * state.lanes;
-    const auto north = hn::LoadU(ops.d, state.previous.data() + offset);
-    const auto substitution =
-        ops.profile_substitution(hn::LoadU(ops.d8, query_keys + offset), substitution_profile);
-    const auto diagonal_score = ops.add(diagonal, substitution);
-    typename LaneOps<Score>::V target_gap;
-    if constexpr (Linear) {
-      target_gap = ops.add(north, ops.open);
-    } else {
-      target_gap = ops.gap(north, hn::LoadU(ops.d, state.gap_state.data() + offset));
-      hn::StoreU(target_gap, ops.d, state.gap_state.data() + offset);
-    }
-    score = ops.restart(hn::Max(diagonal_score, hn::Max(target_gap, query_gap)));
-    if constexpr (Linear) {
-      query_gap = ops.add(score, ops.open);
-    } else {
-      query_gap = ops.gap(score, query_gap);
-    }
-    hn::StoreU(score, ops.d, state.intermediate.data() + offset);
-    diagonal = north;
-  }
-
-  auto endpoints = query_gap;
-  for (usize distance = 1; distance < state.lanes; distance *= 2) {
-    auto shifted = hn::SlideUpLanes(ops.d, endpoints, distance);
-    shifted = hn::IfThenElse(hn::FirstN(ops.d, distance), ops.neg_inf, shifted);
-    const i64 penalty64 =
-        static_cast<i64>(ops.params.extend) * static_cast<i64>(state.segments * distance);
-    const Score penalty = static_cast<Score>(std::clamp<i64>(
-        penalty64, std::numeric_limits<Score>::lowest(), std::numeric_limits<Score>::max()));
-    endpoints = hn::Max(endpoints, ops.add(shifted, hn::Set(ops.d, penalty)));
-  }
-
-  auto carry = hn::Slide1Up(ops.d, endpoints);
-  carry = hn::InsertLane(carry, 0, ops.params.neg_inf);
-  auto column_best = ops.neg_inf;
-  for (usize segment = 0; segment < state.segments; ++segment) {
-    const usize offset = segment * state.lanes;
-    score = hn::Max(hn::LoadU(ops.d, state.intermediate.data() + offset), carry);
-    hn::StoreU(score, ops.d, state.current.data() + offset);
-    column_best = hn::Max(column_best, score);
-    if constexpr (Linear) {
-      carry = ops.add(score, ops.open);
-    } else {
-      carry = ops.gap(score, carry);
-    }
-    if (bottom_query_gap != nullptr && segment == bottom_index % state.segments) {
-      *bottom_query_gap = hn::ExtractLane(carry, bottom_index / state.segments);
-    }
-  }
-  std::swap(state.previous, state.current);
-  return column_best;
-}
-
-template <typename Score>
-HWY_INLINE typename LaneOps<Score>::V scan_column_dispatch(
-    ScanState<Score> &state,
-    const u8 *HWY_RESTRICT query_keys,
-    Score top_left,
-    Score top_query_gap,
-    usize bottom_index,
-    Score *bottom_query_gap,
-    typename LaneOps<Score>::Profile substitution_profile,
-    const LaneOps<Score> &HWY_RESTRICT ops) noexcept {
-  if (ops.linear_gap) {
-    return scan_column<Score, true>(state,
-                                    query_keys,
-                                    top_left,
-                                    top_query_gap,
-                                    bottom_index,
-                                    bottom_query_gap,
-                                    substitution_profile,
-                                    ops);
-  }
-  return scan_column<Score, false>(state,
-                                   query_keys,
-                                   top_left,
-                                   top_query_gap,
-                                   bottom_index,
-                                   bottom_query_gap,
-                                   substitution_profile,
-                                   ops);
-}
-
-template <typename Score>
-[[nodiscard]] usize find_query(const ScanState<Score> &state,
-                               Score wanted,
-                               const LaneOps<Score> &ops) {
-  const auto value = hn::Set(ops.d, wanted);
-  usize best = std::numeric_limits<usize>::max();
-  for (usize segment = 0; segment < state.segments; ++segment) {
-    const auto equal =
-        hn::Eq(hn::LoadU(ops.d, state.previous.data() + segment * state.lanes), value);
-    const intptr_t lane = hn::FindFirstTrue(ops.d, equal);
-    if (lane >= 0) {
-      best = std::min(best, static_cast<usize>(lane) * state.segments + segment + 1);
-    }
-  }
-  return best;
-}
-
-template <typename Score>
-void scan_kernel(SequenceView query,
-                 std::span<const SequenceView> targets,
-                 const ScoreScheme &scoring,
-                 std::span<AlignmentScore> output,
-                 AlignmentMode mode,
-                 Arena &arena) {
+template <typename Score, bool Local, bool Linear>
+HWY_NOINLINE void scan_dp(SequenceView query,
+                          std::span<const SequenceView> targets,
+                          const ScoreScheme &scoring,
+                          std::span<AlignmentScore> output,
+                          AlignmentMode mode,
+                          Arena &arena) {
   AA_ASSERT(output.size() >= targets.size(), "output span is too small");
   const ArenaFrame frame(arena);
-  const LaneOps<Score> ops(scoring, mode);
-  const bool local = mode == AlignmentMode::Local;
+  const LaneOps<Score> ops(scoring, Local ? AlignmentMode::Local : mode);
+  const bool track_query_edge = !Local && (mode == AlignmentMode::SemiGlobalQueryFixed ||
+                                           mode == AlignmentMode::SemiGlobalOverlap);
+  const bool track_target_edge = !Local && (mode == AlignmentMode::SemiGlobalTargetFixed ||
+                                            mode == AlignmentMode::SemiGlobalOverlap);
   const usize lanes = hn::Lanes(ops.d);
   const usize block_rows = std::min(query.size(), kScanBlockRows);
   const usize segments = (block_rows + lanes - 1) / lanes;
@@ -167,14 +42,10 @@ void scan_kernel(SequenceView query,
   for (const SequenceView target : targets) {
     maximum_target = std::max(maximum_target, target.size());
   }
-  ScanState<Score> state{
-      .lanes = lanes,
-      .segments = segments,
-      .previous = arena.allocate_span<Score>(values),
-      .current = arena.allocate_span<Score>(values),
-      .intermediate = arena.allocate_span<Score>(values),
-      .gap_state = arena.allocate_span<Score>(ops.linear_gap ? 0 : values),
-  };
+  auto previous = arena.allocate_span<Score>(values);
+  auto current = arena.allocate_span<Score>(values);
+  auto intermediate = arena.allocate_span<Score>(values);
+  auto gap_state = arena.allocate_span<Score>(Linear ? 0 : values);
   auto boundary = arena.allocate_span<Score>(blocks > 1 ? maximum_target + 1 : 0);
   auto query_gap_boundary = arena.allocate_span<Score>(blocks > 1 ? maximum_target + 1 : 0);
   auto packed_query = arena.allocate_span<u8>(blocks * values);
@@ -182,6 +53,7 @@ void scan_kernel(SequenceView query,
   for (usize block = 0; block < blocks; ++block) {
     const usize begin = block * kScanBlockRows;
     const usize rows = std::min(kScanBlockRows, query.size() - begin);
+    const usize segments = (rows + lanes - 1) / lanes;
     for (usize local = 0; local < rows; ++local) {
       packed_query[block * values + (local % segments) * lanes + local / segments] =
           kernels::query_key(query[begin + local]);
@@ -190,6 +62,10 @@ void scan_kernel(SequenceView query,
 
   for (usize target_index = 0; target_index < targets.size(); ++target_index) {
     const SequenceView target = targets[target_index];
+    if (target.empty()) {
+      output[target_index] = {};
+      continue;
+    }
     if (blocks > 1) {
       for (usize position = 0; position <= target.size(); ++position) {
         boundary[position] = ops.params.target_boundary(position);
@@ -208,15 +84,16 @@ void scan_kernel(SequenceView query,
     for (usize block = 0; block < blocks; ++block) {
       const usize query_begin = block * kScanBlockRows;
       const usize query_rows = std::min(kScanBlockRows, query.size() - query_begin);
+      const usize segments = (query_rows + lanes - 1) / lanes;
       const usize bottom_index = query_rows - 1;
       const usize bottom_offset = (bottom_index % segments) * lanes + bottom_index / segments;
-      std::fill(state.previous.begin(), state.previous.end(), ops.params.neg_inf);
+      std::fill(previous.begin(), previous.end(), ops.params.neg_inf);
       for (usize local = 0; local < query_rows; ++local) {
-        state.previous[(local % segments) * lanes + local / segments] =
+        previous[(local % segments) * lanes + local / segments] =
             ops.params.query_boundary(query_begin + local + 1);
       }
-      if (!ops.linear_gap) {
-        std::fill(state.gap_state.begin(), state.gap_state.end(), ops.params.neg_inf);
+      if constexpr (!Linear) {
+        std::fill(gap_state.begin(), gap_state.end(), ops.params.neg_inf);
       }
 
       Score top_left = blocks > 1 ? boundary[0] : ops.params.target_boundary(0);
@@ -233,24 +110,88 @@ void scan_kernel(SequenceView query,
                                                      static_cast<i64>(top) + ops.params.open));
         }
         const auto substitution_profile = ops.profile(profiles.data(), target[target_position - 1]);
-        const auto column_best = scan_column_dispatch<Score>(state,
-                                                             packed_query.data() + block * values,
-                                                             top_left,
-                                                             top_gap,
-                                                             bottom_index,
-                                                             bottom_gap,
-                                                             substitution_profile,
-                                                             ops);
-        const Score bottom = state.previous[bottom_offset];
+        auto diagonal =
+            hn::Slide1Up(ops.d, hn::LoadU(ops.d, previous.data() + (segments - 1) * lanes));
+        diagonal = hn::InsertLane(diagonal, 0, top_left);
+        auto query_gap = hn::InsertLane(ops.neg_inf, 0, top_gap);
+        auto score = ops.neg_inf;
+
+        for (usize segment = 0; segment < segments; ++segment) {
+          const usize offset = segment * lanes;
+          const auto north = hn::LoadU(ops.d, previous.data() + offset);
+          const auto substitution = ops.profile_substitution(
+              hn::LoadU(ops.d8, packed_query.data() + block * values + offset),
+              substitution_profile);
+          const auto diagonal_score = ops.add(diagonal, substitution);
+          typename LaneOps<Score>::V target_gap;
+          if constexpr (Linear) {
+            target_gap = ops.add(north, ops.open);
+          } else {
+            target_gap = ops.gap(north, hn::LoadU(ops.d, gap_state.data() + offset));
+            hn::StoreU(target_gap, ops.d, gap_state.data() + offset);
+          }
+          score = hn::Max(diagonal_score, hn::Max(target_gap, query_gap));
+          if constexpr (Local && std::is_same_v<Score, i32>)
+            score = hn::Max(score, ops.restart_floor);
+          if constexpr (Linear) {
+            query_gap = ops.add(score, ops.open);
+          } else {
+            query_gap = ops.gap(score, query_gap);
+          }
+          hn::StoreU(score, ops.d, intermediate.data() + offset);
+          diagonal = north;
+        }
+
+        // Prefix propagation between stripes, followed by the correction sweep.
+        auto endpoints = query_gap;
+        for (usize distance = 1; distance < lanes; distance *= 2) {
+          auto shifted = hn::SlideUpLanes(ops.d, endpoints, distance);
+          shifted = hn::IfThenElse(hn::FirstN(ops.d, distance), ops.neg_inf, shifted);
+          const i64 penalty64 = static_cast<i64>(std::max(ops.params.open, ops.params.extend)) *
+                                static_cast<i64>(segments * distance);
+          const Score penalty = static_cast<Score>(std::clamp<i64>(
+              penalty64, std::numeric_limits<Score>::lowest(), std::numeric_limits<Score>::max()));
+          endpoints = hn::Max(endpoints, ops.add(shifted, hn::Set(ops.d, penalty)));
+        }
+
+        auto carry = hn::Slide1Up(ops.d, endpoints);
+        carry = hn::InsertLane(carry, 0, ops.params.neg_inf);
+        auto column_best = ops.neg_inf;
+        for (usize segment = 0; segment < segments; ++segment) {
+          const usize offset = segment * lanes;
+          score = hn::Max(hn::LoadU(ops.d, intermediate.data() + offset), carry);
+          hn::StoreU(score, ops.d, current.data() + offset);
+          if constexpr (Local)
+            column_best = hn::Max(column_best, score);
+          if constexpr (Linear) {
+            carry = ops.add(score, ops.open);
+          } else {
+            carry = ops.gap(score, carry);
+          }
+          if (bottom_gap != nullptr && segment == bottom_index % segments) {
+            *bottom_gap = hn::ExtractLane(carry, bottom_index / segments);
+          }
+        }
+        std::swap(previous, current);
+        const Score bottom = previous[bottom_offset];
         if (blocks > 1) {
           boundary[target_position] = bottom;
         }
         top_left = top;
 
-        if (local) {
+        if constexpr (Local) {
           const Score maximum = hn::ReduceMax(ops.d, column_best);
           if (maximum >= anywhere.score) {
-            const usize local_query = find_query(state, maximum, ops);
+            const auto wanted = hn::Set(ops.d, maximum);
+            usize local_query = std::numeric_limits<usize>::max();
+            for (usize segment = 0; segment < segments; ++segment) {
+              const auto equal =
+                  hn::Eq(hn::LoadU(ops.d, previous.data() + segment * lanes), wanted);
+              const intptr_t lane = hn::FindFirstTrue(ops.d, equal);
+              if (lane >= 0)
+                local_query =
+                    std::min(local_query, static_cast<usize>(lane) * segments + segment + 1);
+            }
             const kernels::Endpoint<Score> candidate{maximum,
                                                      static_cast<u32>(query_begin + local_query),
                                                      static_cast<u32>(target_position)};
@@ -259,8 +200,7 @@ void scan_kernel(SequenceView query,
             }
           }
         }
-        if (block + 1 == blocks && (mode == AlignmentMode::SemiGlobalQueryFixed ||
-                                    mode == AlignmentMode::SemiGlobalOverlap)) {
+        if (block + 1 == blocks && track_query_edge) {
           const kernels::Endpoint<Score> bottom_candidate{
               bottom, static_cast<u32>(query.size()), static_cast<u32>(target_position)};
           if (kernels::better(bottom_candidate, query_edge)) {
@@ -272,12 +212,11 @@ void scan_kernel(SequenceView query,
         boundary[0] = ops.params.query_boundary(query_begin + query_rows);
       }
 
-      if (mode == AlignmentMode::SemiGlobalTargetFixed ||
-          mode == AlignmentMode::SemiGlobalOverlap) {
+      if (track_target_edge) {
         for (usize segment = 0; segment < segments; ++segment) {
           for (usize lane = 0; lane < lanes; ++lane) {
             const usize local = lane * segments + segment + 1;
-            const kernels::Endpoint<Score> candidate{state.previous[segment * lanes + lane],
+            const kernels::Endpoint<Score> candidate{previous[segment * lanes + lane],
                                                      static_cast<u32>(query_begin + local),
                                                      static_cast<u32>(target.size())};
             if (kernels::better(candidate, target_edge)) {
@@ -288,12 +227,31 @@ void scan_kernel(SequenceView query,
       }
     }
 
-    const Score corner_score = blocks > 1 ? boundary[target.size()]
-                                          : state.previous[((query.size() - 1) % segments) * lanes +
-                                                           (query.size() - 1) / segments];
+    const Score corner_score =
+        blocks > 1
+            ? boundary[target.size()]
+            : previous[((query.size() - 1) % segments) * lanes + (query.size() - 1) / segments];
     const kernels::Endpoint<Score> corner{
         corner_score, static_cast<u32>(query.size()), static_cast<u32>(target.size())};
     output[target_index] = kernels::finish(ops.params, anywhere, query_edge, target_edge, corner);
+  }
+}
+
+template <typename Score>
+void scan_kernel(SequenceView query,
+                 std::span<const SequenceView> targets,
+                 const ScoreScheme &scoring,
+                 std::span<AlignmentScore> output,
+                 AlignmentMode mode,
+                 Arena &arena) {
+  const auto run = [&]<bool Local, bool Linear>() {
+    scan_dp<Score, Local, Linear>(query, targets, scoring, output, mode, arena);
+  };
+  const bool linear = scoring.gap_open == scoring.gap_extend;
+  if (mode == AlignmentMode::Local) {
+    linear ? run.template operator()<true, true>() : run.template operator()<true, false>();
+  } else {
+    linear ? run.template operator()<false, true>() : run.template operator()<false, false>();
   }
 }
 
@@ -310,13 +268,14 @@ void scan_width(SequenceView query,
                 AlignmentMode mode,
                 Arena &arena,
                 std::span<AlignmentScore> output) {
-  if (query.empty()) {
-    scalar(query, targets, scoring, mode, arena, output);
-  } else {
-    static_assert(std::is_same_v<Score, i16> || std::is_same_v<Score, i32>);
-    HWY_EXPORT_T(ScanDispatch, scan_kernel<Score>);
-    HWY_DYNAMIC_DISPATCH_T(ScanDispatch)(query, targets, scoring, output, mode, arena);
+  AA_ASSERT(output.size() >= targets.size(), "output span is too small");
+  if (query.empty() || targets.empty()) {
+    std::fill_n(output.begin(), targets.size(), AlignmentScore{});
+    return;
   }
+  static_assert(std::is_same_v<Score, i16> || std::is_same_v<Score, i32>);
+  HWY_EXPORT_T(ScanDispatch, scan_kernel<Score>);
+  HWY_DYNAMIC_DISPATCH_T(ScanDispatch)(query, targets, scoring, output, mode, arena);
 }
 
 void scan_i16(SequenceView query,

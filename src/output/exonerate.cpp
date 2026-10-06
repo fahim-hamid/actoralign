@@ -12,16 +12,17 @@ std::expected<ExonerateWriter, std::string> open_exonerate(const Config &config,
 
 std::expected<void, std::string> write(ExonerateWriter &writer,
                                        const Context &context,
-                                       const QueryResult &result) {
+                                       SequenceId query_id,
+                                       const AlignmentResult &result) {
   for (const TargetAlignment &target : result.alignments) {
     const Alignment &alignment = target.alignment;
     const auto cigar = cigar_for(result, alignment);
     text_stream(writer.output) << (writer.format == Format::ExonerateCigar ? "cigar:" : "vulgar:")
-                               << ' ' << sequence_name(context.queries, result.query, "query_")
-                               << ' ' << alignment.query_begin << ' ' << alignment.query_end
-                               << " + " << sequence_name(context.targets, target.target, "target_")
-                               << ' ' << alignment.target_begin << ' ' << alignment.target_end
-                               << " + " << alignment.score;
+                               << ' ' << sequence_name(context.queries, query_id, "query_") << ' '
+                               << alignment.query_begin << ' ' << alignment.query_end << " + "
+                               << sequence_name(context.targets, target.target, "target_") << ' '
+                               << alignment.target_begin << ' ' << alignment.target_end << " + "
+                               << alignment.score;
     for (const CigarOp op : cigar) {
       if (writer.format == Format::ExonerateCigar) {
         const char kind = op.kind == CigarKind::Insertion  ? 'I'

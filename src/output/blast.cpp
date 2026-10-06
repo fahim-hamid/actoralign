@@ -6,18 +6,14 @@
 namespace actoralign::output {
 namespace {
 
-usize database_length(const SequenceStore &targets) {
-  return targets.bases.size();
-}
-
 void write_tabular_record(std::ostream &out,
                           const Context &context,
-                          const QueryResult &result,
+                          SequenceId query_id,
                           const TargetAlignment &target,
                           const AlignmentStats &stats) {
   const double identity =
       stats.length == 0 ? 0.0 : 100.0 * stats.matches / static_cast<double>(stats.length);
-  out << sequence_name(context.queries, result.query, "query_") << '\t'
+  out << sequence_name(context.queries, query_id, "query_") << '\t'
       << sequence_name(context.targets, target.target, "target_") << '\t' << std::fixed
       << std::setprecision(3) << identity << '\t' << stats.length << '\t' << stats.mismatches
       << '\t' << stats.gap_opens << '\t' << target.alignment.query_begin + 1 << '\t'
@@ -127,8 +123,7 @@ void write_pairwise_alignment(std::ostream &out,
 void write_xml_statistics(std::ostream &out, const Context &context) {
   out << "      <Iteration_stat><Statistics>\n"
       << "        <Statistics_db-num>" << context.targets.size() << "</Statistics_db-num>\n"
-      << "        <Statistics_db-len>" << database_length(context.targets)
-      << "</Statistics_db-len>\n"
+      << "        <Statistics_db-len>" << context.targets.bases.size() << "</Statistics_db-len>\n"
       << "        <Statistics_hsp-len>0</Statistics_hsp-len>\n"
       << "        <Statistics_eff-space>0</Statistics_eff-space>\n"
       << "        <Statistics_kappa>0</Statistics_kappa>\n"
@@ -139,7 +134,7 @@ void write_xml_statistics(std::ostream &out, const Context &context) {
 
 void write_json_statistics(std::ostream &out, const Context &context) {
   out << "\"stat\":{\"db_num\":" << context.targets.size()
-      << ",\"db_len\":" << database_length(context.targets)
+      << ",\"db_len\":" << context.targets.bases.size()
       << ",\"hsp_len\":0,\"eff_space\":0,\"kappa\":0,\"lambda\":0,\"entropy\":0}";
 }
 
@@ -200,19 +195,20 @@ std::expected<BlastWriter, std::string> open_blast(const Config &config,
 
 std::expected<void, std::string> write(BlastWriter &writer,
                                        const Context &context,
-                                       const QueryResult &result) {
-  const std::string query_name = sequence_name(context.queries, result.query, "query_");
+                                       SequenceId query_id,
+                                       const AlignmentResult &result) {
+  const std::string query_name = sequence_name(context.queries, query_id, "query_");
   auto &out = text_stream(writer.output);
   if (writer.format == Format::BlastPairwise) {
-    out << "Query= " << sequence_description(context.queries, result.query, "query_")
-        << "\nLength=" << context.queries.sequence(result.query).size() << "\n\n";
+    out << "Query= " << sequence_description(context.queries, query_id, "query_")
+        << "\nLength=" << context.queries.sequence(query_id).size() << "\n\n";
   } else if (writer.format == Format::BlastXml) {
     out << "    <Iteration>\n      <Iteration_iter-num>" << writer.queries_written + 1
         << "</Iteration_iter-num>\n      <Iteration_query-ID>" << xml_escape(query_name)
         << "</Iteration_query-ID>\n      <Iteration_query-def>"
-        << xml_escape(sequence_description(context.queries, result.query, "query_"))
+        << xml_escape(sequence_description(context.queries, query_id, "query_"))
         << "</Iteration_query-def>\n      <Iteration_query-len>"
-        << context.queries.sequence(result.query).size()
+        << context.queries.sequence(query_id).size()
         << "</Iteration_query-len>\n      <Iteration_hits>\n";
   } else if (writer.format == Format::BlastJson) {
     if (!writer.first_query) {
@@ -236,8 +232,8 @@ std::expected<void, std::string> write(BlastWriter &writer,
         << ",\"gap_extend\":" << -static_cast<int>(context.scoring.gap_extend)
         << "},\"results\":{\"search\":{\"query_id\":\"" << json_escape(query_name)
         << "\",\"query_title\":\""
-        << json_escape(sequence_description(context.queries, result.query, "query_"))
-        << "\",\"query_len\":" << context.queries.sequence(result.query).size() << ",\"hits\":[";
+        << json_escape(sequence_description(context.queries, query_id, "query_"))
+        << "\",\"query_len\":" << context.queries.sequence(query_id).size() << ",\"hits\":[";
   }
 
   bool first_hit = true;
@@ -248,9 +244,9 @@ std::expected<void, std::string> write(BlastWriter &writer,
     const auto stats = alignment_stats(alignment, cigar);
     const std::string target_name = sequence_name(context.targets, target.target, "target_");
     if (writer.format == Format::BlastTabular) {
-      write_tabular_record(out, context, result, target, stats);
+      write_tabular_record(out, context, query_id, target, stats);
     } else if (writer.format == Format::BlastPairwise) {
-      const auto text = aligned_text(context.queries.sequence(result.query),
+      const auto text = aligned_text(context.queries.sequence(query_id),
                                      context.targets.sequence(target.target),
                                      alignment,
                                      cigar);
@@ -261,7 +257,7 @@ std::expected<void, std::string> write(BlastWriter &writer,
                                stats,
                                text);
     } else if (writer.format == Format::BlastXml) {
-      const auto text = aligned_text(context.queries.sequence(result.query),
+      const auto text = aligned_text(context.queries.sequence(query_id),
                                      context.targets.sequence(target.target),
                                      alignment,
                                      cigar);
@@ -293,7 +289,7 @@ std::expected<void, std::string> write(BlastWriter &writer,
           << "</Hsp_hseq>\n            <Hsp_midline>" << text.middle
           << "</Hsp_midline>\n          </Hsp></Hit_hsps>\n        </Hit>\n";
     } else {
-      const auto text = aligned_text(context.queries.sequence(result.query),
+      const auto text = aligned_text(context.queries.sequence(query_id),
                                      context.targets.sequence(target.target),
                                      alignment,
                                      cigar);

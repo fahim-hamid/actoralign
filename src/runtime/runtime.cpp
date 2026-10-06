@@ -5,7 +5,6 @@
 #include <caf/all.hpp>
 #include <caf/log/level.hpp>
 #include <caf/logger.hpp>
-#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -20,137 +19,11 @@ namespace actoralign::runtime {
 namespace {
 
 constexpr u32 any_cpu = std::numeric_limits<u32>::max();
-constexpr double i16_linear_interseq_min_occupancy = 0.5859375;
-constexpr double i16_affine_interseq_min_occupancy = 0.4296875;
-constexpr double i32_linear_interseq_min_occupancy = 0.725;
-constexpr double i32_affine_interseq_min_occupancy = 0.5;
 std::atomic_flag affinity_warning = ATOMIC_FLAG_INIT;
 
-void initialize_caf() {
-  static std::once_flag once;
-  std::call_once(once, caf::core::init_global_meta_objects);
-}
-
-struct Batch {
-  SequenceId query;
-  AlignmentKernel kernel;
-  usize target_begin;
-  usize target_end;
-};
-
-struct BatchPlan {
-  std::vector<SequenceId> target_order;
-  std::vector<Batch> batches;
-};
-
-struct BatchResult {
-  std::vector<output::TargetAlignment> alignments;
-  std::vector<CigarOp> cigar_ops;
-};
-
-AlignmentKernel automatic_kernel(usize query_length,
-                                 std::span<const SequenceId> target_ids,
-                                 const SequenceStore &targets,
-                                 const ScoreScheme &scoring,
-                                 AlignmentMode mode) {
-  usize target_extent = 0;
-  double target_bases = 0;
-  bool use_i16 = true;
-  for (const SequenceId target : target_ids) {
-    const usize target_length = targets.sequence(target).size();
-    target_extent = std::max(target_extent, target_length);
-    target_bases += static_cast<double>(target_length);
-    use_i16 &= score_fits_i16(query_length, target_length, scoring, mode);
-  }
-
-  const bool linear = scoring.gap_open == scoring.gap_extend;
-  const usize physical_count = align_up(target_ids.size(), interseq_batch_size(use_i16));
-  const double occupancy = target_extent == 0
-                               ? 1.0
-                               : target_bases / (static_cast<double>(physical_count) *
-                                                 static_cast<double>(target_extent));
-  const double threshold =
-      use_i16 ? (linear ? i16_linear_interseq_min_occupancy : i16_affine_interseq_min_occupancy)
-              : (linear ? i32_linear_interseq_min_occupancy : i32_affine_interseq_min_occupancy);
-  return occupancy >= threshold ? AlignmentKernel::Interseq : AlignmentKernel::Antidiagonal;
-}
-
-BatchPlan make_batches(const SequenceStore &queries,
-                       const SequenceStore &targets,
-                       const ScoreScheme &scoring,
-                       AlignConfig align_config,
-                       usize max_batch_size) {
-  AA_TIME(BatchBuild);
-
-  BatchPlan result;
-  result.target_order.resize(targets.size());
-  for (usize target = 0; target < targets.size(); ++target) {
-    result.target_order[target] = SequenceId{static_cast<u32>(target)};
-  }
-  std::sort(
-      result.target_order.begin(), result.target_order.end(), [&](SequenceId lhs, SequenceId rhs) {
-        const usize lhs_length = targets.sequence(lhs).size();
-        const usize rhs_length = targets.sequence(rhs).size();
-        return lhs_length != rhs_length ? lhs_length > rhs_length : lhs.value < rhs.value;
-      });
-
-  for (usize query_index = 0; query_index < queries.size(); ++query_index) {
-    const SequenceId query{static_cast<u32>(query_index)};
-    const usize query_length = queries.sequence(query).size();
-    usize target_begin = 0;
-    while (target_begin < result.target_order.size()) {
-      const usize first_target_length = targets.sequence(result.target_order[target_begin]).size();
-      const bool use_i16 =
-          score_fits_i16(query_length, first_target_length, scoring, align_config.mode);
-      usize width = align_config.kernel == AlignmentKernel::Automatic ||
-                            align_config.kernel == AlignmentKernel::Interseq
-                        ? interseq_batch_size(use_i16)
-                        : usize{1};
-      if (max_batch_size != 0) {
-        width = std::min(width, max_batch_size);
-      }
-      usize target_end =
-          std::min(result.target_order.size(), target_begin + std::max<usize>(1, width));
-      while (target_end > target_begin + 1) {
-        const usize last_target_length =
-            targets.sequence(result.target_order[target_end - 1]).size();
-        if (score_fits_i16(query_length, last_target_length, scoring, align_config.mode) ==
-            use_i16) {
-          break;
-        }
-        --target_end;
-      }
-
-      AlignmentKernel kernel = align_config.kernel;
-      if (kernel == AlignmentKernel::Automatic) {
-        kernel = automatic_kernel(query_length,
-                                  std::span<const SequenceId>(result.target_order)
-                                      .subspan(target_begin, target_end - target_begin),
-                                  targets,
-                                  scoring,
-                                  align_config.mode);
-      }
-      if (kernel == AlignmentKernel::Antidiagonal &&
-          align_config.kernel == AlignmentKernel::Automatic) {
-        while (target_begin < target_end) {
-          result.batches.push_back({query, kernel, target_begin, target_begin + 1});
-          ++target_begin;
-        }
-      } else {
-        result.batches.push_back({query, kernel, target_begin, target_end});
-        target_begin = target_end;
-      }
-    }
-  }
-
-  return result;
-}
-
 struct QueryWork {
-  output::QueryResult result;
+  AlignmentResult result;
   std::string encoded;
-  usize batch_begin = 0;
-  usize batch_end = 0;
   usize remaining_batches = 0;
   bool encoded_ready = false;
 };
@@ -163,7 +36,7 @@ struct Run {
   AlignConfig config;
   bool encode_in_workers;
   output::Writer writer;
-  std::vector<BatchResult> batch_results;
+  std::vector<AlignmentResult> batch_results;
   std::vector<QueryWork> query_work;
 };
 
@@ -177,92 +50,6 @@ struct Worker {
   u32 cpu = any_cpu;
 };
 
-void initialize_affinity(Worker &worker) {
-  if (worker.cpu == any_cpu) {
-    return;
-  }
-  const u32 cpu = std::exchange(worker.cpu, any_cpu);
-  if (!os::bind_current_thread(cpu) && !affinity_warning.test_and_set(std::memory_order_relaxed)) {
-    caf::logger::log(caf::log::level::warning,
-                     "actoralign",
-                     "failed to bind compute workers to CPUs; continuing without affinity");
-  }
-}
-
-void compute_batch(caf::stateful_actor<Worker> *self, usize batch_index) {
-  AA_TIME(Batch);
-  auto &state = self->state();
-  const Batch batch = state.run->plan.batches[batch_index];
-  AA_ASSERT(batch.target_begin < batch.target_end &&
-                batch.target_end <= state.run->plan.target_order.size(),
-            "alignment batch is out of bounds");
-
-  const SequenceView query = state.run->queries.sequence(batch.query);
-  const usize batch_size = batch.target_end - batch.target_begin;
-
-  state.targets.clear();
-  state.targets.reserve(batch_size);
-  u64 batch_cells = 0;
-  for (usize target_index = batch.target_begin; target_index < batch.target_end; ++target_index) {
-    const SequenceView target =
-        state.run->targets.sequence(state.run->plan.target_order[target_index]);
-    state.targets.push_back(target);
-    batch_cells += static_cast<u64>(query.size()) * static_cast<u64>(target.size());
-  }
-  state.scores.resize(batch_size);
-  {
-    AA_TIME_WORK(Kernel, batch_cells);
-    score_batch(batch.kernel,
-                query,
-                state.targets,
-                state.run->scoring,
-                state.run->config.mode,
-                state.arena,
-                state.scores);
-  }
-
-  BatchResult &result = state.run->batch_results[batch_index];
-  usize alignment_count = 0;
-  usize traceback_failures = 0;
-  for (usize index = 0; index < batch_size; ++index) {
-    const AlignmentScore endpoint = state.scores[index];
-    if (endpoint.score < state.run->config.score_threshold ||
-        (state.run->config.mode == AlignmentMode::Local && endpoint.score == 0)) {
-      continue;
-    }
-
-    const SequenceId target = state.run->plan.target_order[batch.target_begin + index];
-    Alignment alignment;
-    const TracebackStatus status = traceback(query,
-                                             state.targets[index],
-                                             endpoint,
-                                             state.run->scoring,
-                                             state.run->config.mode,
-                                             state.arena,
-                                             alignment,
-                                             state.cigar);
-    if (status != TracebackStatus::Ok) {
-      ++traceback_failures;
-      self->mail(static_cast<u64>(batch.query.value),
-                 static_cast<u64>(target.value),
-                 endpoint.score,
-                 endpoint.query_end,
-                 endpoint.target_end,
-                 static_cast<u8>(status))
-          .send(state.coordinator);
-      continue;
-    }
-
-    alignment.cigar_offset = result.cigar_ops.size();
-    result.cigar_ops.insert(result.cigar_ops.end(), state.cigar.ops.begin(), state.cigar.ops.end());
-    result.alignments.push_back({target, alignment});
-    ++alignment_count;
-  }
-  AA_COUNT(Alignments, alignment_count);
-  AA_COUNT(CigarOps, result.cigar_ops.size());
-  AA_COUNT(TracebackFailures, traceback_failures);
-}
-
 caf::behavior compute_worker(caf::stateful_actor<Worker> *self,
                              std::shared_ptr<Run> run,
                              caf::actor coordinator,
@@ -274,15 +61,98 @@ caf::behavior compute_worker(caf::stateful_actor<Worker> *self,
       [self](u64 batch_index) {
         AA_TIME(ActorCompute);
         auto &state = self->state();
-        initialize_affinity(state);
-        compute_batch(self, batch_index);
+        if (state.cpu != any_cpu) {
+          const u32 cpu = std::exchange(state.cpu, any_cpu);
+          if (!os::bind_current_thread(cpu) &&
+              !affinity_warning.test_and_set(std::memory_order_relaxed)) {
+            caf::logger::log(caf::log::level::warning,
+                             "actoralign",
+                             "failed to bind compute workers to CPUs; continuing without affinity");
+          }
+        }
+        {
+          AA_TIME(Batch);
+          Run &run = *state.run;
+          const Batch batch = run.plan.batches[batch_index];
+          AA_ASSERT(batch.target_begin < batch.target_end &&
+                        batch.target_end <= run.plan.target_order.size(),
+                    "alignment batch is out of bounds");
+
+          const SequenceView query = run.queries.sequence(batch.query);
+          const usize batch_size = batch.target_end - batch.target_begin;
+
+          state.targets.clear();
+          state.targets.reserve(batch_size);
+          u64 batch_cells = 0;
+          for (usize target_index = batch.target_begin; target_index < batch.target_end;
+               ++target_index) {
+            const SequenceView target = run.targets.sequence(run.plan.target_order[target_index]);
+            state.targets.push_back(target);
+            batch_cells += static_cast<u64>(query.size()) * static_cast<u64>(target.size());
+          }
+          state.scores.resize(batch_size);
+          {
+            AA_TIME_WORK(Kernel, batch_cells);
+            score_batch(batch.kernel,
+                        query,
+                        state.targets,
+                        run.scoring,
+                        run.config.mode,
+                        state.arena,
+                        state.scores);
+          }
+
+          AlignmentResult &result = run.batch_results[batch_index];
+          usize alignment_count = 0;
+          usize traceback_failures = 0;
+          for (usize index = 0; index < batch_size; ++index) {
+            const AlignmentScore endpoint = state.scores[index];
+            if ((endpoint.query_end == 0 && endpoint.target_end == 0) ||
+                endpoint.score < run.config.score_threshold ||
+                (run.config.mode == AlignmentMode::Local && endpoint.score == 0)) {
+              continue;
+            }
+
+            const SequenceId target = run.plan.target_order[batch.target_begin + index];
+            Alignment alignment;
+            const TracebackStatus status = traceback(query,
+                                                     state.targets[index],
+                                                     endpoint,
+                                                     run.scoring,
+                                                     run.config.mode,
+                                                     state.arena,
+                                                     alignment,
+                                                     state.cigar);
+            if (status != TracebackStatus::Ok) {
+              ++traceback_failures;
+              self->mail(static_cast<u64>(batch.query.value),
+                         static_cast<u64>(target.value),
+                         endpoint.score,
+                         endpoint.query_end,
+                         endpoint.target_end,
+                         static_cast<u8>(status))
+                  .send(state.coordinator);
+              continue;
+            }
+
+            alignment.cigar_offset = result.cigar_ops.size();
+            result.cigar_ops.insert(
+                result.cigar_ops.end(), state.cigar.ops.begin(), state.cigar.ops.end());
+            result.alignments.push_back({target, alignment});
+            ++alignment_count;
+          }
+          AA_COUNT(Alignments, alignment_count);
+          AA_COUNT(CigarOps, result.cigar_ops.size());
+          AA_COUNT(TracebackFailures, traceback_failures);
+        }
         self->mail(caf::actor_cast<caf::actor>(self), batch_index).send(state.coordinator);
       },
       [self](i64 query) {
         AA_TIME(ActorCompute);
         auto &state = self->state();
         QueryWork &work = state.run->query_work[static_cast<usize>(query)];
-        work.encoded = output::encode(state.run->writer, work.result);
+        work.encoded =
+            output::encode(state.run->writer, SequenceId{static_cast<u32>(query)}, work.result);
         self->mail(caf::actor_cast<caf::actor>(self), query).send(state.coordinator);
       },
       [self](caf::close_atom) {
@@ -298,9 +168,10 @@ caf::behavior output_worker(caf::event_based_actor *self,
       [self, run, coordinator](u64 query) {
         AA_TIME(ActorOutput);
         QueryWork &work = run->query_work[query];
-        auto written = run->encode_in_workers
-                           ? output::write(run->writer, work.result.query, work.encoded)
-                           : output::write(run->writer, work.result);
+        auto written =
+            run->encode_in_workers
+                ? output::write(run->writer, SequenceId{static_cast<u32>(query)}, work.encoded)
+                : output::write(run->writer, SequenceId{static_cast<u32>(query)}, work.result);
         std::string error;
         if (!written) {
           error = std::move(written.error());
@@ -327,7 +198,8 @@ struct Coordinator {
   std::shared_ptr<Run> run;
   caf::actor client;
   caf::actor writer;
-  std::deque<usize> pending_batches;
+  usize next_batch = 0;
+  usize admitted_batch_end = 0;
   std::vector<caf::actor> idle_workers;
   usize workers_alive = 0;
   usize next_query_to_admit = 0;
@@ -355,42 +227,30 @@ std::string_view traceback_status_name(u8 status) {
   return "unknown";
 }
 
-void admit_queries(Coordinator &state) {
+void schedule(caf::stateful_actor<Coordinator> *self) {
+  auto &state = self->state();
+  if (state.failed) {
+    return;
+  }
   while (state.admitted_queries < state.query_window &&
          state.next_query_to_admit < state.run->query_work.size()) {
     const usize query = state.next_query_to_admit++;
     ++state.admitted_queries;
-    const QueryWork &work = state.run->query_work[query];
-    for (usize batch_index = work.batch_begin; batch_index < work.batch_end; ++batch_index) {
-      state.pending_batches.push_back(batch_index);
-    }
+    state.admitted_batch_end = state.run->plan.query_offsets[query + 1];
   }
-}
-
-void dispatch_batches(caf::event_based_actor *self, Coordinator &state) {
-  while (!state.failed && !state.pending_batches.empty() && !state.idle_workers.empty()) {
+  while (state.next_batch < state.admitted_batch_end && !state.idle_workers.empty()) {
     const caf::actor compute = std::move(state.idle_workers.back());
     state.idle_workers.pop_back();
-    const usize batch_index = state.pending_batches.front();
-    state.pending_batches.pop_front();
-    self->mail(static_cast<u64>(batch_index)).send(compute);
+    const usize batch = state.next_batch++;
+    self->mail(static_cast<u64>(batch)).send(compute);
   }
-}
-
-void write_ready(caf::event_based_actor *self, Coordinator &state) {
-  if (!state.failed && !state.output_busy &&
-      state.next_query_to_write < state.next_query_to_admit &&
-      state.run->query_work[state.next_query_to_write].remaining_batches == 0 &&
-      (!state.run->encode_in_workers ||
-       state.run->query_work[state.next_query_to_write].encoded_ready)) {
-    state.output_busy = true;
-    self->mail(static_cast<u64>(state.next_query_to_write)).send(state.writer);
+  if (!state.output_busy && state.next_query_to_write < state.next_query_to_admit) {
+    const QueryWork &work = state.run->query_work[state.next_query_to_write];
+    if (work.remaining_batches == 0 && (!state.run->encode_in_workers || work.encoded_ready)) {
+      state.output_busy = true;
+      self->mail(static_cast<u64>(state.next_query_to_write)).send(state.writer);
+    }
   }
-}
-
-void schedule(caf::event_based_actor *self, Coordinator &state) {
-  dispatch_batches(self, state);
-  write_ready(self, state);
 }
 
 void close_worker(caf::event_based_actor *self, Coordinator &state, const caf::actor &compute) {
@@ -423,48 +283,6 @@ void complete(caf::stateful_actor<Coordinator> *self) {
   self->quit();
 }
 
-void assemble_query(Run &run, usize query) {
-  QueryWork &work = run.query_work[query];
-  output::QueryResult &result = work.result;
-  usize alignment_count = 0;
-  usize cigar_count = 0;
-  for (usize batch_index = work.batch_begin; batch_index < work.batch_end; ++batch_index) {
-    alignment_count += run.batch_results[batch_index].alignments.size();
-    cigar_count += run.batch_results[batch_index].cigar_ops.size();
-  }
-  result.alignments.reserve(alignment_count);
-  result.cigar_ops.reserve(cigar_count);
-  for (usize batch_index = work.batch_begin; batch_index < work.batch_end; ++batch_index) {
-    BatchResult &batch = run.batch_results[batch_index];
-    const usize offset = result.cigar_ops.size();
-    for (output::TargetAlignment &alignment : batch.alignments) {
-      alignment.alignment.cigar_offset += offset;
-      result.alignments.push_back(alignment);
-    }
-    result.cigar_ops.insert(result.cigar_ops.end(), batch.cigar_ops.begin(), batch.cigar_ops.end());
-    batch = {};
-  }
-  std::stable_sort(
-      result.alignments.begin(), result.alignments.end(), [](const auto &lhs, const auto &rhs) {
-        if (lhs.alignment.score != rhs.alignment.score) {
-          return lhs.alignment.score > rhs.alignment.score;
-        }
-        if (lhs.target.value != rhs.target.value) {
-          return lhs.target.value < rhs.target.value;
-        }
-        if (lhs.alignment.target_begin != rhs.alignment.target_begin) {
-          return lhs.alignment.target_begin < rhs.alignment.target_begin;
-        }
-        if (lhs.alignment.target_end != rhs.alignment.target_end) {
-          return lhs.alignment.target_end < rhs.alignment.target_end;
-        }
-        if (lhs.alignment.query_begin != rhs.alignment.query_begin) {
-          return lhs.alignment.query_begin < rhs.alignment.query_begin;
-        }
-        return lhs.alignment.query_end < rhs.alignment.query_end;
-      });
-}
-
 caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
                           std::shared_ptr<Run> run,
                           caf::actor client,
@@ -488,8 +306,7 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
     state.idle_workers.push_back(
         self->spawn<caf::detached>(compute_worker, state.run, coordinator_handle, cpu));
   }
-  admit_queries(state);
-  schedule(self, state);
+  schedule(self);
   if (state.run->query_work.empty()) {
     self->mail(caf::close_atom_v).send(state.writer);
   }
@@ -528,15 +345,18 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
         AA_ASSERT(work.remaining_batches != 0, "invalid remaining batch count");
         --work.remaining_batches;
         if (work.remaining_batches == 0) {
-          assemble_query(*state.run, query);
+          const auto &offsets = state.run->plan.query_offsets;
+          work.result =
+              merge_batches(std::span(state.run->batch_results)
+                                .subspan(offsets[query], offsets[query + 1] - offsets[query]));
           if (state.run->encode_in_workers) {
             self->mail(static_cast<i64>(query)).send(compute);
-            schedule(self, state);
+            schedule(self);
             return;
           }
         }
         state.idle_workers.push_back(compute);
-        schedule(self, state);
+        schedule(self);
       },
       [self](const caf::actor &compute, i64 query_value) {
         AA_TIME(ActorCoordinator);
@@ -549,7 +369,7 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
         const usize query = static_cast<usize>(query_value);
         state.run->query_work[query].encoded_ready = true;
         state.idle_workers.push_back(compute);
-        schedule(self, state);
+        schedule(self);
       },
       [self](caf::ok_atom, std::string error) {
         AA_TIME(ActorCoordinator);
@@ -573,13 +393,12 @@ caf::behavior coordinator(caf::stateful_actor<Coordinator> *self,
 
         AA_ASSERT(query == state.next_query_to_write, "writer acknowledged the wrong query");
         QueryWork &work = state.run->query_work[query];
-        work.result = {.query = SequenceId{static_cast<u32>(query)}};
+        work.result = {};
         work.encoded = {};
         ++state.next_query_to_write;
         --state.admitted_queries;
         state.output_busy = false;
-        admit_queries(state);
-        schedule(self, state);
+        schedule(self);
         if (state.next_query_to_write == state.run->query_work.size()) {
           self->mail(caf::close_atom_v).send(state.writer);
         }
@@ -623,30 +442,17 @@ std::expected<void, std::string> align_to(const SequenceStore &queries,
       .config = align_config,
       .encode_in_workers = encode_in_workers,
       .writer = std::move(writer),
-      .batch_results = std::vector<BatchResult>(batch_count),
+      .batch_results = std::vector<AlignmentResult>(batch_count),
       .query_work = std::vector<QueryWork>(queries.size()),
   });
   for (usize query = 0; query < queries.size(); ++query) {
-    run->query_work[query].result.query = SequenceId{static_cast<u32>(query)};
-    if (batch_count == 0 && encode_in_workers) {
-      run->query_work[query].encoded_ready = true;
-    }
-  }
-  for (usize batch_index = 0; batch_index < run->plan.batches.size(); ++batch_index) {
-    const Batch batch = run->plan.batches[batch_index];
-    const usize query = batch.query.value;
-    AA_ASSERT(query < queries.size(), "query id is out of bounds");
     QueryWork &work = run->query_work[query];
-    if (work.remaining_batches == 0) {
-      work.batch_begin = batch_index;
-    } else {
-      AA_ASSERT(work.batch_end == batch_index, "query batches are not contiguous");
-    }
-    work.batch_end = batch_index + 1;
-    ++work.remaining_batches;
+    work.remaining_batches = run->plan.query_offsets[query + 1] - run->plan.query_offsets[query];
+    work.encoded_ready = work.remaining_batches == 0 && encode_in_workers;
   }
 
-  initialize_caf();
+  static std::once_flag caf_initialized;
+  std::call_once(caf_initialized, caf::core::init_global_meta_objects);
   caf::actor_system_config caf_config;
   caf_config.set("caf.scheduler.max-threads", 1u);
   caf_config.set("caf.logger.console.verbosity", "error");

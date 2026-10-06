@@ -23,6 +23,7 @@ constexpr usize counter_count = static_cast<usize>(Counter::Count);
 constexpr std::array metric_names{
     "run",
     "input",
+    "parse",
     "batch_build",
     "batch",
     "actor_compute",

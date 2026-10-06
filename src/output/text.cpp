@@ -61,7 +61,7 @@ char base_character(Base base) {
   return character;
 }
 
-std::span<const CigarOp> cigar_for(const QueryResult &result, const Alignment &alignment) {
+std::span<const CigarOp> cigar_for(const AlignmentResult &result, const Alignment &alignment) {
   AA_ASSERT(alignment.cigar_offset <= result.cigar_ops.size() &&
                 alignment.cigar_count <= result.cigar_ops.size() - alignment.cigar_offset,
             "alignment CIGAR range is out of bounds");

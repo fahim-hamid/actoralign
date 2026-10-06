@@ -8,7 +8,7 @@
 
 namespace actoralign::input {
 
-std::expected<SequenceStore, std::string> read_fasta(std::string_view path) {
+std::expected<std::string, std::string> read_file(std::string_view path) {
   AA_TIME(Input);
 
   std::ifstream input(std::string(path), std::ios::binary);
@@ -31,9 +31,13 @@ std::expected<SequenceStore, std::string> read_fasta(std::string_view path) {
     return std::unexpected("unable to read FASTA file: " + std::string(path));
   }
 
+  return file;
+}
+
+std::expected<SequenceStore, std::string> parse_fasta(std::string_view file) {
+  AA_TIME(Parse);
   SequenceStore store;
   store.bases.reserve(file.size());
-  store.headers.reserve(file.size());
 
   usize offset = 0;
   while (offset < file.size()) {

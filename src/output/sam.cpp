@@ -135,14 +135,15 @@ std::expected<SamWriter, std::string> open_sam(const Config &config,
 
 std::expected<void, std::string> write(SamWriter &writer,
                                        const Context &context,
-                                       const QueryResult &result) {
-  const SequenceView query = context.queries.sequence(result.query);
+                                       SequenceId query_id,
+                                       const AlignmentResult &result) {
+  const SequenceView query = context.queries.sequence(query_id);
   std::string sequence;
   sequence.reserve(query.size());
   for (const Base base : query) {
     sequence.push_back(base_character(base));
   }
-  const std::string query_name = sam_name(sequence_name(context.queries, result.query, "query_"));
+  const std::string query_name = sam_name(sequence_name(context.queries, query_id, "query_"));
 
   for (usize index = 0; index < result.alignments.size(); ++index) {
     const TargetAlignment &target = result.alignments[index];

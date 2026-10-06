@@ -7,6 +7,7 @@ namespace actoralign::instrument {
 enum class Metric : u8 {
   Run,
   Input,
+  Parse,
   BatchBuild,
   Batch,
   ActorCompute,

@@ -82,15 +82,16 @@ std::expected<PafWriter, std::string> open_paf(const Config &config) {
 
 std::expected<void, std::string> write(PafWriter &writer,
                                        const Context &context,
-                                       const QueryResult &result) {
-  return write(writer, encode_paf(context, result));
+                                       SequenceId query_id,
+                                       const AlignmentResult &result) {
+  return write(writer, encode_paf(context, query_id, result));
 }
 
-std::string encode_paf(const Context &context, const QueryResult &result) {
+std::string encode_paf(const Context &context, SequenceId query_id, const AlignmentResult &result) {
   std::string encoded;
   encoded.reserve(result.alignments.size() * 128 + result.cigar_ops.size() * 3);
-  const std::string query_name = sequence_name(context.queries, result.query, "query_");
-  const usize query_length = context.queries.sequence(result.query).size();
+  const std::string query_name = sequence_name(context.queries, query_id, "query_");
+  const usize query_length = context.queries.sequence(query_id).size();
   std::string cigar_text;
   for (const TargetAlignment &target : result.alignments) {
     const auto cigar = cigar_for(result, target.alignment);

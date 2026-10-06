@@ -96,54 +96,52 @@ int main(int argc, char **argv) {
       ->default_str("auto");
   CLI11_PARSE(app, argc, argv);
 
-  auto queries = input::read_fasta(query_fasta);
-  auto targets = input::read_fasta(target_fasta);
-  if (!queries || !targets) {
-    const std::string &error = !queries ? queries.error() : targets.error();
-    std::print(stderr, "error: {}\n", error);
-    return 1;
-  }
+  const auto run = [&]() -> std::expected<void, std::string> {
+    const ScoreScheme scoring{static_cast<i8>(match_score),
+                              static_cast<i8>(mismatch_score),
+                              static_cast<i8>(gap_open_score.value_or(gap_score)),
+                              static_cast<i8>(gap_extend_score.value_or(gap_score))};
+    const AlignConfig align_config{
+        .mode = AlignmentMode::Local, .kernel = kernel, .score_threshold = score_threshold};
+    output::Config output_config{.path = output_path, .format = output_format};
+    const auto format = output::resolve_format(output_config);
+    if (!format) {
+      return std::unexpected(format.error());
+    }
+    output_config.format = *format;
 
-  const i8 match = static_cast<i8>(match_score);
-  const i8 mismatch = static_cast<i8>(mismatch_score);
-  const i8 gap_open =
-      gap_open_score ? static_cast<i8>(*gap_open_score) : static_cast<i8>(gap_score);
-  const i8 gap_extend =
-      gap_extend_score ? static_cast<i8>(*gap_extend_score) : static_cast<i8>(gap_score);
-  const ScoreScheme scoring{match, mismatch, gap_open, gap_extend};
+    SequenceStore queries, targets;
+    for (const auto &[path, store] :
+         {std::pair{query_fasta, &queries}, std::pair{target_fasta, &targets}}) {
+      auto file = input::read_file(path);
+      if (!file) {
+        return std::unexpected(file.error());
+      }
+      auto parsed = input::parse_fasta(*file);
+      if (!parsed) {
+        return std::unexpected(path + ": " + parsed.error());
+      }
+      *store = std::move(*parsed);
+    }
 
-  const AlignConfig align_config{
-      .mode = AlignmentMode::Local,
-      .kernel = kernel,
-      .score_threshold = score_threshold,
+    auto writer = output::open(std::move(output_config),
+                               {.queries = queries,
+                                .targets = targets,
+                                .scoring = scoring,
+                                .mode = align_config.mode,
+                                .target_fasta_path = target_fasta});
+    if (!writer) {
+      return std::unexpected(writer.error());
+    }
+    return runtime::align_to(queries,
+                             targets,
+                             scoring,
+                             align_config,
+                             {.threads = threads, .max_batch_size = max_batch_size},
+                             std::move(*writer));
   };
-  output::Config output_config{.path = output_path, .format = output_format};
-  const auto resolved_format = output::resolve_format(output_config);
-  if (!resolved_format) {
-    std::print(stderr, "error: {}\n", resolved_format.error());
-    return 1;
-  }
-  output_config.format = *resolved_format;
-  auto writer = output::open(std::move(output_config),
-                             {
-                                 .queries = *queries,
-                                 .targets = *targets,
-                                 .scoring = scoring,
-                                 .mode = align_config.mode,
-                                 .target_fasta_path = target_fasta,
-                             });
-  if (!writer) {
-    std::print(stderr, "error: {}\n", writer.error());
-    return 1;
-  }
-  const auto aligned = runtime::align_to(*queries,
-                                         *targets,
-                                         scoring,
-                                         align_config,
-                                         {.threads = threads, .max_batch_size = max_batch_size},
-                                         std::move(*writer));
-  if (!aligned) {
-    std::print(stderr, "error: {}\n", aligned.error());
+  if (auto result = run(); !result) {
+    std::print(stderr, "error: {}\n", result.error());
     return 1;
   }
 }
