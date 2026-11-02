@@ -408,6 +408,63 @@ noise; the rest are unchanged):
 | query_long local affine | 32.4 / 32.5 | 12.6 / 12.6 | |
 | query_short local affine | 22.7 / 22.9 | 6.0 / 5.9 | |
 
-Open items now: striped affine on multi-block queries (15 %); striped's per-column fixed cost
-on short queries (query_short local linear striped at 9.5 against global 18.2, the DP body is
-under 40 % of cycles there); the lazy-F unsigned compares on AVX2; the byte pass for striped.
+Open items after this pass: striped affine on multi-block queries (15 %); striped's per-column
+fixed cost on short queries (query_short local linear striped at 9.5 against global 18.2, the DP
+body is under 40 % of cycles there); the lazy-F unsigned compares on AVX2.
+
+## Striped byte pass (2026-11-02, later the same day)
+
+`kernel_striped<i8>` compiles from the same template (32 lanes, blocks of 4096 rows, `low`
+indices and `stripe_prefix` penalties fit a byte), so `simd_score_bytes` now takes the kernel
+and `score_batch` tries bytes for local striped batches as it did for interseq, with the same
+`ByteHint`. The tests run `striped8` and `inter8` through `score_batch` (the planned path), the
+other cases keep pinning a width. Gate: 0 failures.
+
+What the byte pass meets on the kernel datasets, counted per batch with the 2/-1/-2 and
+-5/-1 schemes: 92 % of all local targets saturate in bytes (interseq reports 96 % because its
+abort marks the rest of a given-up batch). query_short and query_long (256 nt against 4096
+nt) saturate 53 to 56 targets of 64 in linear mode, so the byte pass is dropped after every
+query's first batch there, and with one batch per query it is tried every time. Striped had
+no abort, so its first version ran the whole byte pass on saturated targets and redid them:
+query_short local linear striped 9.7 to 4.9 in 0.5 s runs, 8.9 in 6 s runs. The kernel now
+stops a target's columns once it passed the ceiling (two chains run while both are alive,
+then each finishes alone); `saturated` is only ever set in local mode, so the other modes
+keep their loop.
+
+GCUPS, one Zen 3 core, striped rows, baseline / byte pass with abort (2 s runs, two rounds
+alternating):
+
+| case | linear | affine |
+|---|---|---|
+| query_long local | 19.6 / 18.8 | 12.5 / 23.9 |
+| query_short local | 9.4 / 9.0 | 5.9 / 7.0 |
+| identity_99 local | 21.1 / 21.0 | 3.4 / 3.6 |
+| uniform_2048 local | 18.6 / 18.5 | 11.5 / 11.5 |
+| long_uniform local | 21.0 / 21.1 | 9.6 / 9.8 |
+| skewed_lengths local | 18.0 / 17.8 | 10.5 / 10.5 |
+| query_short global | 18.2 / 18.3 | 7.4 / 7.5 |
+
+Affine scores of a 256 nt query fit a byte, linear ones mostly do not: the linear cells pay the
+columns until the ceiling (about 4 %), the affine cells gain up to 90 %. End to end through the
+CLI (one thread, local, `--kernel striped`), the scheme decides: with 2/-1/-2 query_short runs
+0.55 s before and 0.62 s after (0.99 s without the abort), uniform_2048 0.39 to 0.41; with
+1/-3/-5, where random scores stay in the logarithmic phase, query_short runs 0.30 to 0.23 and
+uniform_2048 0.18 to 0.11, below interseq's 0.19 with its own byte pass. The planner's
+occupancy thresholds were swept on the 2/-1/-2 scheme, where interseq wins dense local
+batches; under a low-scoring scheme striped with bytes wins uniform_2048 outright. The
+crossover depends on the scheme (lazy-F and the rescan both cost less when the column maximum
+rarely rises), which the planner does not know: open item.
+
+Measurement note: the bench keeps one `ByteHint` per query for the duration of a repetition,
+so a dataset with one batch per query pays the full first-iteration byte pass in every
+repetition. With `--benchmark_min_time=0.5s` that first iteration is most of the run and
+striped local rows read 10 to 50 % low; byte-pass rows need runs of 2 s or more, or the pinned
+`i16` rows for the kernel alone.
+
+Rejected: an eager first lazy-F pass for stripes of at most 8 segments (run the whole stripe
+without the exit test, since the data-dependent exit mispredicts about once per column: on
+query_short local linear striped 14 % of cycles sit in the lazy-F loop and 16 % on its exit
+target). It gained 1 to 3 % on query_short local and lost 2 to 9 % on the affine cells of the
+long datasets (identity_99 local affine 3.6 to 3.2): the byte pass makes 256 nt queries 8
+segments, and where the gap is large the exit at segment 0 is predictable and the eager pass
+is pure cost.

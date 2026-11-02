@@ -53,21 +53,26 @@ constexpr Scoring SCHEMES[] = {{2, -3, -5, -1},
                                {127, -128, -2, -2}};
 constexpr usize SMALL_SCHEMES = 5;
 
+// `planned` cases go through score_batch, which picks the width itself and in local mode
+// tries bytes first; the others pin the width through score_batch_as.
 struct KernelCase {
   const char *name;
   Kernel kernel;
   bool narrow;
+  bool planned;
 };
 
-constexpr KernelCase KERNELS[] = {{"striped16", Kernel::Striped, true},
-                                  {"striped32", Kernel::Striped, false},
-                                  {"scan16", Kernel::Scan, true},
-                                  {"scan32", Kernel::Scan, false},
-                                  {"anti16", Kernel::Antidiagonal, true},
-                                  {"anti32", Kernel::Antidiagonal, false},
-                                  {"inter16", Kernel::Interseq, true},
-                                  {"inter32", Kernel::Interseq, false},
-                                  {"automatic", Kernel::Automatic, false}};
+constexpr KernelCase KERNELS[] = {{"striped8", Kernel::Striped, true, true},
+                                  {"striped16", Kernel::Striped, true, false},
+                                  {"striped32", Kernel::Striped, false, false},
+                                  {"scan16", Kernel::Scan, true, false},
+                                  {"scan32", Kernel::Scan, false, false},
+                                  {"anti16", Kernel::Antidiagonal, true, false},
+                                  {"anti32", Kernel::Antidiagonal, false, false},
+                                  {"inter8", Kernel::Interseq, true, true},
+                                  {"inter16", Kernel::Interseq, true, false},
+                                  {"inter32", Kernel::Interseq, false, false},
+                                  {"automatic", Kernel::Automatic, false, true}};
 
 static usize comparisons = 0;
 
@@ -75,10 +80,10 @@ static usize comparisons = 0;
 // striped for the rest.
 static void check_kernels(Arena *arena, Seq query, Seqs targets, usize scheme, Mode mode) {
   std::vector<AlignScore> expected(targets.size()), actual(targets.size());
-  for (const auto &[name, kernel, narrow] : KERNELS) {
+  for (const auto &[name, kernel, narrow, planned] : KERNELS) {
     const Kernel reference = kernel == Kernel::Striped ? Kernel::Interseq : Kernel::Striped;
     score_batch_as(reference, false, query, targets, SCHEMES[scheme], mode, arena, expected);
-    if (kernel == Kernel::Automatic)
+    if (planned)
       score_batch(kernel, query, targets, SCHEMES[scheme], mode, arena, actual);
     else
       score_batch_as(kernel, narrow, query, targets, SCHEMES[scheme], mode, arena, actual);

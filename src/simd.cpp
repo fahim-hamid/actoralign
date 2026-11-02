@@ -713,17 +713,17 @@ HWY_NOINLINE void kernel_striped(Seq query,
       striped_begin(s, chain, targets[first + chain]);
     const usize shorter =
         count == 2 ? std::min(s.target[0].size(), s.target[1].size()) : s.target[0].size();
-    const usize longer = count == 2 && s.target[1].size() > s.target[0].size() ? 1 : 0;
     for (usize block = 0; block < s.stripes.blocks; ++block) {
       striped_block_begin(s, block, count);
-      for (usize column = 1; column <= shorter; ++column) {
-        if (count == 2)
+      // Both chains while both have columns left, then each on its own; a target that passed
+      // the ceiling is redone at the next width, so its remaining columns are not computed.
+      usize column = 1;
+      if (count == 2)
+        for (; column <= shorter && !s.saturated[0] && !s.saturated[1]; ++column)
           striped_column<2>(s, 0, column);
-        else
-          striped_column<1>(s, 0, column);
-      }
-      for (usize column = shorter + 1; column <= s.target[longer].size(); ++column)
-        striped_column<1>(s, longer, column);
+      for (usize chain = 0; chain < count; ++chain)
+        for (usize rest = column; rest <= s.target[chain].size() && !s.saturated[chain]; ++rest)
+          striped_column<1>(s, chain, rest);
       for (usize chain = 0; chain < count; ++chain)
         striped_block_end(s, chain);
     }
@@ -1743,18 +1743,34 @@ void simd_score(Kernel kernel,
   return run_width<u32>(kernel, query, targets, scoring, mode, arena, output);
 }
 
-// Local mode in bytes: interseq only, twice the lanes, every lane that passes the ceiling
-// redone at 16 bits by the caller.
-void simd_score_bytes(Seq query,
+// Local mode in bytes: interseq or striped, twice the lanes, every target that passes the
+// ceiling redone at 16 bits by the caller.
+template <bool Linear>
+void run_bytes(Kernel kernel,
+               Seq query,
+               Seqs targets,
+               Scoring scoring,
+               Mode mode,
+               Arena *arena,
+               std::span<AlignScore> output) {
+  if (kernel == Kernel::Striped)
+    return kernel_striped<i8, Linear>(query, targets, scoring, mode, arena, output);
+  if (kernel == Kernel::Interseq)
+    return run_interseq<i8, Linear>(query, targets, scoring, mode, arena, output);
+  fatal("kernel has no byte pass");
+}
+
+void simd_score_bytes(Kernel kernel,
+                      Seq query,
                       Seqs targets,
                       Scoring scoring,
                       Mode mode,
                       Arena *arena,
                       std::span<AlignScore> output) {
   if (scoring.gap_open == scoring.gap_extend)
-    run_interseq<i8, true>(query, targets, scoring, mode, arena, output);
+    run_bytes<true>(kernel, query, targets, scoring, mode, arena, output);
   else
-    run_interseq<i8, false>(query, targets, scoring, mode, arena, output);
+    run_bytes<false>(kernel, query, targets, scoring, mode, arena, output);
 }
 
 // ---------------------------------------------------------------------------
@@ -2128,15 +2144,15 @@ void score_batch(Kernel kernel,
   const bool narrow = score_fits_i16(query.size(), extent, scoring, mode);
   if (kernel == Kernel::Automatic)
     kernel = kernel_select(query.size(), targets.size(), extent, bases, scoring, mode);
-  // Local scores of unrelated sequences fit a byte, so a local interseq batch tries bytes
-  // first and redoes the lanes that saturated. The byte pass costs about half a 16-bit pass,
-  // so it pays while fewer than half the lanes saturate; a query whose batch saturates more
-  // than that drops bytes for the rest of its batches through `hint`.
+  // Local scores of unrelated sequences fit a byte, so a local interseq or striped batch tries
+  // bytes first and redoes the targets that saturated. The byte pass costs about half a 16-bit
+  // pass, so it pays while fewer than half the targets saturate; a query whose batch saturates
+  // more than that drops bytes for the rest of its batches through `hint`.
   const bool bytes =
-      mode == Mode::Local && kernel == Kernel::Interseq && narrow &&
+      mode == Mode::Local && (kernel == Kernel::Interseq || kernel == Kernel::Striped) && narrow &&
       (hint == nullptr || hint->state.load(std::memory_order_relaxed) != BYTES_DROPPED);
   if (bytes) {
-    HWY_DYNAMIC_DISPATCH(simd_score_bytes)(query, targets, scoring, mode, arena, output);
+    HWY_DYNAMIC_DISPATCH(simd_score_bytes)(kernel, query, targets, scoring, mode, arena, output);
     usize saturated = 0;
     for (const AlignScore &score : output)
       saturated += score.score == SATURATED;
