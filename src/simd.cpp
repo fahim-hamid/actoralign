@@ -389,10 +389,17 @@ void stripe_offer_right(const StripeBlock &block, const Score *h, u32 columns, B
 }
 
 // Local candidates in the striped layout (striped, scan): when the column maximum can improve
-// the best or tie it with a smaller end, find its first query position in the stripe.
+// the best or tie it with a smaller end, find its first query position in the stripe. The
+// first cell of the winning lane holding the maximum is where its running maximum last rose,
+// which `low` records per lane in blocks of BEST_BLOCK segments, unless a later correction
+// pass raised it: those passes touch a prefix of `touched` segments, searched first. Nothing
+// else needs searching: a tie whose first cell lies past the best's query end finds nothing
+// in either place and offers nothing.
 template <typename Score>
 HWY_INLINE void stripe_offer(const Dp<Score> &dp,
                              typename Dp<Score>::V column_best,
+                             typename Dp<Score>::V low,
+                             usize touched,
                              const Score *stripe,
                              usize segments,
                              usize query_offset,
@@ -415,13 +422,22 @@ HWY_INLINE void stripe_offer(const Dp<Score> &dp,
       return;
     limit = std::min(segments, best->query_end - first);
   }
-  for (usize segment = 0; segment < limit; ++segment) {
-    const auto equal = hn::Eq(hn::LoadU(d, stripe + segment * lanes), wanted);
-    if (static_cast<usize>(hn::FindFirstTrue(d, equal)) == lane) {
-      best_offer(best, maximum, static_cast<u32>(first + segment), column);
-      return;
+  const auto search = [&](usize begin, usize end) {
+    for (usize segment = begin; segment < std::min(end, limit); ++segment) {
+      const auto equal = hn::Eq(hn::LoadU(d, stripe + segment * lanes), wanted);
+      if (static_cast<usize>(hn::FindFirstTrue(d, equal)) == lane) {
+        best_offer(best, maximum, static_cast<u32>(first + segment), column);
+        return true;
+      }
     }
-  }
+    return false;
+  };
+  const usize block =
+      segments > BEST_BLOCK ? static_cast<usize>(hn::ExtractLane(low, lane)) * BEST_BLOCK : 0;
+  if (block <= touched)
+    search(0, std::max(touched, block + BEST_BLOCK));
+  else if (!search(0, touched))
+    search(block, block + BEST_BLOCK);
 }
 
 // The striped layout holds query positions `lane * segments + segment`. Given, per lane, the F
@@ -513,16 +529,23 @@ void striped_block_begin(Striped<Score, Linear> &s, usize index, usize chains) {
 // (linear) or while extending it still beats opening one from the corrected cell (affine). The
 // first segment where it cannot ends the correction; the strict affine test applied to linear
 // gaps is why parasail's striped functions and SSW return wrong linear scores.
+template <typename Score>
+struct LazyF {
+  typename Dp<Score>::V column_best;
+  usize touched;
+};
+
 template <bool Linear, typename Score>
-HWY_INLINE typename Dp<Score>::V striped_lazy_f(const Gaps<Score> &gaps,
-                                                Score *h,
-                                                usize segments,
-                                                typename Dp<Score>::V f,
-                                                Score top_gap,
-                                                typename Dp<Score>::V column_best) {
+HWY_INLINE LazyF<Score> striped_lazy_f(const Gaps<Score> &gaps,
+                                       Score *h,
+                                       usize segments,
+                                       typename Dp<Score>::V f,
+                                       Score top_gap,
+                                       typename Dp<Score>::V column_best) {
   using V = typename Dp<Score>::V;
   const typename Dp<Score>::D d;
   const usize lanes = hn::Lanes(d);
+  usize touched = 0;
   for (usize pass = 1; pass < lanes; ++pass) {
     f = hn::InsertLane(hn::Slide1Up(d, f), 0, top_gap);
     usize segment = 0;
@@ -539,10 +562,11 @@ HWY_INLINE typename Dp<Score>::V striped_lazy_f(const Gaps<Score> &gaps,
         break;
       f = extended;
     }
+    touched = std::max(touched, std::min(segment + 1, segments));
     if (segment < segments)
       break;
   }
-  return column_best;
+  return {column_best, touched};
 }
 
 // One column of the block for `Chains` targets starting at `first`: the recurrence down the
@@ -566,6 +590,8 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize first, usize col
   V h_diag[Chains];
   V f[Chains];
   V column_best[Chains];
+  V snapshot[Chains];
+  V low[Chains];
   for (usize chain = 0; chain < Chains; ++chain) {
     const usize which = first + chain;
     std::swap(s.h_prev[which], s.h_next[which]);
@@ -580,33 +606,49 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize first, usize col
     h_diag[chain] = hn::InsertLane(hn::Slide1Up(d, last), 0, s.top_left[which]);
     f[chain] = hn::InsertLane(hn::Zero(d), 0, top_gap[chain]);
     column_best[chain] = hn::Zero(d);
+    snapshot[chain] = hn::Zero(d);
+    low[chain] = hn::Zero(d);
   }
 
-  HWY_UNROLL(4)
-  for (usize segment = 0; segment < segments; ++segment) {
-    const usize offset = segment * lanes;
-    for (usize chain = 0; chain < Chains; ++chain) {
-      const V h_left = hn::LoadU(d, h_prev[chain] + offset);
-      const V substitution = hn::LoadU(d, row[chain] + offset);
-      V e;
-      if constexpr (Linear) {
-        e = gap_open(gaps, h_left);
-      } else {
-        e = gap_next<Linear>(gaps, h_left, hn::LoadU(d, e_state[chain] + offset));
-        hn::StoreU(e, d, e_state[chain] + offset);
+  const usize block_step = TRACKED<Score> ? BEST_BLOCK : segments;
+  for (usize block = 0; block < segments; block += block_step) {
+    const usize block_end = std::min(segments, block + block_step);
+    HWY_UNROLL(4)
+    for (usize segment = block; segment < block_end; ++segment) {
+      const usize offset = segment * lanes;
+      for (usize chain = 0; chain < Chains; ++chain) {
+        const V h_left = hn::LoadU(d, h_prev[chain] + offset);
+        const V substitution = hn::LoadU(d, row[chain] + offset);
+        V e;
+        if constexpr (Linear) {
+          e = gap_open(gaps, h_left);
+        } else {
+          e = gap_next<Linear>(gaps, h_left, hn::LoadU(d, e_state[chain] + offset));
+          hn::StoreU(e, d, e_state[chain] + offset);
+        }
+        const V h = dp_cell(h_diag[chain], substitution, e, f[chain]);
+        hn::StoreU(h, d, h_next[chain] + offset);
+        column_best[chain] = track<Score>(column_best[chain], h);
+        f[chain] = gap_next<Linear>(gaps, h, f[chain]);
+        h_diag[chain] = h_left;
       }
-      const V h = dp_cell(h_diag[chain], substitution, e, f[chain]);
-      hn::StoreU(h, d, h_next[chain] + offset);
-      column_best[chain] = track<Score>(column_best[chain], h);
-      f[chain] = gap_next<Linear>(gaps, h, f[chain]);
-      h_diag[chain] = h_left;
     }
+    // One compare per block remembers which block last raised each lane's maximum (see
+    // stripe_offer); a stripe of one block has nothing to remember.
+    if (TRACKED<Score> && segments > BEST_BLOCK)
+      for (usize chain = 0; chain < Chains; ++chain) {
+        const auto improved = hn::Gt(column_best[chain], snapshot[chain]);
+        low[chain] = hn::IfThenElse(
+            improved, hn::Set(d, static_cast<Score>(block / BEST_BLOCK)), low[chain]);
+        snapshot[chain] = column_best[chain];
+      }
   }
 
   for (usize chain = 0; chain < Chains; ++chain) {
     const usize which = first + chain;
-    column_best[chain] = striped_lazy_f<Linear>(
+    const LazyF<Score> lazy = striped_lazy_f<Linear>(
         gaps, h_next[chain], segments, f[chain], top_gap[chain], column_best[chain]);
+    column_best[chain] = lazy.column_best;
     s.top_left[which] = top[chain];
     if (!last_block) {
       // The F leaving the block's bottom row, with every lane above accounted for: the last
@@ -618,6 +660,8 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize first, usize col
     if constexpr (TRACKED<Score>)
       stripe_offer(s.dp,
                    column_best[chain],
+                   low[chain],
+                   lazy.touched,
                    h_next[chain],
                    segments,
                    s.block.query_begin,
@@ -833,6 +877,8 @@ HWY_INLINE void scan_column(Scan<Score, Linear> &s, usize column) {
   if constexpr (TRACKED<Score>)
     stripe_offer(s.dp,
                  column_best,
+                 hn::Zero(d),
+                 segments,
                  s.h_prev,
                  segments,
                  s.block.query_begin,

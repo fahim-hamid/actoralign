@@ -352,3 +352,62 @@ GCUPS, one Zen 3 core, start of the pass / end:
 Open items, in order of expected value: striped affine on multi-block queries (15 %); a two-row
 pass for local mode (needs the first row in a second tile for the endpoint search); the two
 unsigned compares emulated on AVX2 in lazy-F; and the byte pass for striped on short queries.
+
+## Style pass and follow-up experiments (2026-11-02)
+
+The style pass (kernel state by reference stated in STYLE.md, no `const_cast`, no lane-count
+fields, the byte table and key lookup moved into the antidiagonal kernel, one `Stripes` layout
+shared by striped and scan with blocks sized in bytes, named planner thresholds, the trace fill
+in the kernels' H/E/F vocabulary) was gated and A/B-measured against the pre-pass build on one
+core. Every production cell is within ±2 % and the sign flips between rounds; the striped
+linear hot loop is instruction-identical before and after (59 instructions, llvm-mca 12
+cycles). A first run read striped global linear 5 % lower, which traced to the loop's start
+address (64-byte aligned before, +16 after, so the 318-byte loop spans one more line); a build
+with `-falign-loops=64` did not change the picture either way and was not kept. Scan gained
+from the two fixes striped already had (boundaries once per call, padded stride): uniform_2048
+global linear 10.7 to 12.2.
+
+Experiments, each gate-clean before measuring:
+
+1. **BEST_BLOCK 16 / 32 / 64** (interseq local tracking blocks): query_long local affine 32.0 /
+   33.3 / 33.4, query_short local affine 22.4 / 23.0 / 23.1, uniform_2048 local affine 15.0 /
+   15.4 / 15.5, local linear flat at 32 and 2 % down at 64. Kept 32.
+2. **STRIP_BYTES 16 / 20 / 24 / 32 KiB**: 24 KiB best or tied in all twelve interseq cells (16
+   KiB costs 1 to 4 % on local). Unchanged.
+3. **Interseq row pairs in local mode.** The first row's cells go to a second tile (`h_mid`)
+   and each row keeps its own running maximum, so the rows commit in order and the tie rule
+   holds. Single-chain local batches, which every i16 redo of a byte pass and every small batch
+   is: long_uniform local linear 10.7 to 12.2 (12.8 in the final run), local affine 7.0 to 7.6
+   (8.3); uniform_4096 local linear 20.5 to 23.1 (24.2), local affine 13.7 to 15.2 (16.3).
+   Two-chain cells unchanged. Kept.
+4. **Striped local rescan.** First attempt (record per lane the block of BEST_BLOCK segments
+   that last raised its column maximum, search the lazy-F prefix, then that block, then
+   everything as a fallback) measured 0 to 2 %, so the profile was taken by address: on
+   uniform_2048 local linear 22 % of cycles sit in `stripe_offer`'s segment scan (compare,
+   movemask, pext, tzcnt), 56 % in the DP body, 4 % in lazy-F. The fallback was the leak: on a
+   tie whose first cell lies past the best's query end the block holds nothing in range and
+   the fallback rescans the whole stripe for nothing. The first occurrence is provably in the
+   lazy-F prefix or in the recorded block, so the fallback went; one-block stripes skip the
+   tracker and the two searches merge when they overlap. uniform_2048 local linear 17.2 to
+   18.7, query_long local linear 19.2 to 19.7, local affine +1 %; query_short local linear
+   9.7 to 9.45 (per-column fixed cost on 7-segment stripes, not recovered); global cells
+   unchanged. Kept.
+
+GCUPS, one Zen 3 core, end of the 2026-10 pass / end of this one (cells that moved beyond
+noise; the rest are unchanged):
+
+| case | interseq | striped | scan |
+|---|---|---|---|
+| uniform_2048 global linear | 30.9 / 31.0 | 28.9 / 28.8 | 10.7 / 12.2 |
+| uniform_2048 local linear | 21.8 / 22.2 | 17.1 / 18.7 | 9.3 / 10.0 |
+| uniform_2048 local affine | 15.0 / 15.5 | 11.5 / 11.6 | 7.1 / 7.6 |
+| uniform_4096 local linear | 20.5 / 24.2 | 19.8 / 19.8 | |
+| uniform_4096 local affine | 13.7 / 16.3 | 11.0 / 11.0 | |
+| long_uniform local linear | 10.7 / 12.8 | 21.7 / 21.2 | 10.1 / 11.3 |
+| long_uniform local affine | 7.0 / 8.3 | 9.9 / 9.8 | 7.4 / 8.0 |
+| query_long local affine | 32.4 / 32.5 | 12.6 / 12.6 | |
+| query_short local affine | 22.7 / 22.9 | 6.0 / 5.9 | |
+
+Open items now: striped affine on multi-block queries (15 %); striped's per-column fixed cost
+on short queries (query_short local linear striped at 9.5 against global 18.2, the DP body is
+under 40 % of cycles there); the lazy-F unsigned compares on AVX2; the byte pass for striped.
