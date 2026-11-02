@@ -21,6 +21,14 @@ bool score_fits_i16(usize query_len, usize target_len, Scoring scoring, Mode mod
   return maximum - minimum <= std::numeric_limits<u16>::max() - scoring.match;
 }
 
+// Lane occupancy at which a batch stops paying for interseq's padding lanes: the measured
+// crossover against striped on uniform_2048 batches, per width and gap model (the occupancy
+// sweep in benchmarks/KERNEL-ANALYSIS.md).
+constexpr double DENSE_NARROW_LINEAR = 75.0 / 128;
+constexpr double DENSE_NARROW_AFFINE = 55.0 / 128;
+constexpr double DENSE_WIDE_LINEAR = 0.725;
+constexpr double DENSE_WIDE_AFFINE = 0.5;
+
 usize batch_width(bool narrow) {
   return 2 * hwy::VectorBytes() / (narrow ? sizeof(i16) : sizeof(i32));
 }
@@ -36,7 +44,8 @@ Kernel kernel_select(usize query_len,
   const usize physical = align_up(target_count, batch_width(narrow) / 2);
   const double occupancy =
       static_cast<double>(target_bases) / (static_cast<double>(physical) * target_extent);
-  const double threshold = narrow ? (linear ? 0.5859375 : 0.4296875) : (linear ? 0.725 : 0.5);
+  const double threshold = narrow ? (linear ? DENSE_NARROW_LINEAR : DENSE_NARROW_AFFINE)
+                                  : (linear ? DENSE_WIDE_LINEAR : DENSE_WIDE_AFFINE);
   // Interseq wins every full batch; striped wins sparse ones, where interseq pays for its
   // padding lanes, except with affine gaps outside local mode, where striped's lazy-F cost
   // outweighs the padding.
