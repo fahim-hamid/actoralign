@@ -1229,6 +1229,7 @@ struct Interseq {
   usize strip;
   Tile<i8> profile;
   Tile<Score> h_up;
+  Tile<Score> h_mid;
   Tile<Score> f_state;
   Tile<Score> h_edge;
   Tile<Score> e_edge;
@@ -1263,6 +1264,7 @@ Interseq<Score, Linear, Chains> interseq_setup(
       .strip = strip,
       .profile = tile_make<i8>(arena, 16 * (extent + 1), total),
       .h_up = tile_make<Score>(arena, strip, total),
+      .h_mid = tile_make<Score>(arena, TRACKED<Score> ? strip : 0, total),
       .f_state = tile_make<Score>(arena, Linear ? 0 : strip, total),
       .h_edge = tile_make<Score>(arena, rows + 1, total),
       .e_edge = tile_make<Score>(arena, Linear ? 0 : rows + 1, total),
@@ -1329,9 +1331,9 @@ void interseq_strip_begin(Interseq<Score, Linear, Chains> &s, usize begin) {
   }
 }
 
-// Commits the lanes whose running maximum rose in this row.
+// Commits the lanes whose running maximum rose in this row, whose cells are in `cells`.
 template <usize Active, typename Score, bool Linear, usize Chains>
-void interseq_commit(Interseq<Score, Linear, Chains> &s, usize row) {
+void interseq_commit(Interseq<Score, Linear, Chains> &s, usize row, Tile<Score> cells) {
   const typename Dp<Score>::D d;
   const usize lanes = hn::Lanes(d);
   Tracker<Score, Chains> &tracker = s.tracker;
@@ -1353,7 +1355,7 @@ void interseq_commit(Interseq<Score, Linear, Chains> &s, usize row) {
       if (scores[lane] == tracker.committed[lane] && row >= s.best[lane].query_end)
         continue;
       usize column = static_cast<usize>(offsets[lane]) * BEST_BLOCK;
-      while (tile_at<Score>(s.h_up, column)[lane] != scores[lane])
+      while (tile_at<Score>(cells, column)[lane] != scores[lane])
         ++column;
       tracker.committed[lane] = scores[lane];
       best_offer(&s.best[lane],
@@ -1444,7 +1446,7 @@ HWY_INLINE void interseq_row(Interseq<Score, Linear, Chains> &s, usize row) {
     s.tracker.low[chain] = low[chain];
   }
   if constexpr (TRACKED<Score>)
-    interseq_commit<Active>(s, row);
+    interseq_commit<Active>(s, row, s.h_up);
   for (usize index = 0; index < s.edge_count; ++index) {
     const usize lane = s.edge_lanes[index];
     const usize length = s.targets[lane].size();
@@ -1455,10 +1457,10 @@ HWY_INLINE void interseq_row(Interseq<Score, Linear, Chains> &s, usize row) {
   }
 }
 
-// Two query rows per pass for a single chain outside local mode: the second row's recurrence
-// runs through F from the first row's cells, which stay in registers, so two recurrences are in
-// flight without a second vector of targets. Only the second row reaches the tiles, so modes
-// that offer the right edge take the one-row pass.
+// Two query rows per pass for a single chain: the second row's recurrence runs through F from
+// the first row's cells, which stay in registers, so two recurrences are in flight without a
+// second vector of targets. The first row reaches a tile only in local mode (`h_mid`, for the
+// endpoint search), so modes that offer the right edge take the one-row pass.
 template <typename Score, bool Linear, usize Chains>
 HWY_INLINE void interseq_row_pair(Interseq<Score, Linear, Chains> &s, usize row) {
   using V = typename Dp<Score>::V;
@@ -1467,6 +1469,7 @@ HWY_INLINE void interseq_row_pair(Interseq<Score, Linear, Chains> &s, usize row)
   const Gaps<Score> gaps = s.dp.gaps;
   const usize width = s.width;
   const Tile<Score> h_up_tile = s.h_up;
+  const Tile<Score> h_mid = s.h_mid;
   const Tile<Score> f_state = s.f_state;
   const Tile<i8> profile0{
       tile_at<Score>(s.profile, s.query[row - 1].value * s.row_stride + s.begin), s.profile.pitch};
@@ -1488,23 +1491,46 @@ HWY_INLINE void interseq_row_pair(Interseq<Score, Linear, Chains> &s, usize row)
   V h1 = h1_edge;
   V h_diag0 = s.h_diag[0];
   V h_diag1 = h0_edge;
+  // Each row keeps its own running maximum so the rows can commit in order (see below).
+  V running0 = s.tracker.running[0];
+  V running1 = running0;
+  V snapshot0 = running0;
+  V snapshot1 = running0;
+  V low0 = s.tracker.low[0];
+  V low1 = low0;
 
-  HWY_UNROLL(2)
-  for (usize column = 0; column < width; ++column) {
-    const V substitution0 = substitution_at(profile0, column);
-    const V substitution1 = substitution_at(profile1, column);
-    const V h_up = hn::LoadU(d, tile_at<Score>(h_up_tile, column));
-    const V f0 = Linear ? gap_open(gaps, h_up) : hn::LoadU(d, tile_at<Score>(f_state, column));
-    h0 = dp_cell(h_diag0, substitution0, e0, f0);
-    e0 = gap_next<Linear>(gaps, h0, e0);
-    const V f1 = gap_next<Linear>(gaps, h0, f0);
-    h1 = dp_cell(h_diag1, substitution1, e1, f1);
-    e1 = gap_next<Linear>(gaps, h1, e1);
-    if constexpr (!Linear)
-      hn::StoreU(gap_next<Linear>(gaps, h1, f1), d, tile_at<Score>(f_state, column));
-    hn::StoreU(h1, d, tile_at<Score>(h_up_tile, column));
-    h_diag0 = h_up;
-    h_diag1 = h0;
+  const usize block_step = TRACKED<Score> ? BEST_BLOCK : width;
+  for (usize block = 0; block < width; block += block_step) {
+    const usize block_end = std::min(width, block + block_step);
+    HWY_UNROLL(2)
+    for (usize column = block; column < block_end; ++column) {
+      const V substitution0 = substitution_at(profile0, column);
+      const V substitution1 = substitution_at(profile1, column);
+      const V h_up = hn::LoadU(d, tile_at<Score>(h_up_tile, column));
+      const V f0 = Linear ? gap_open(gaps, h_up) : hn::LoadU(d, tile_at<Score>(f_state, column));
+      h0 = dp_cell(h_diag0, substitution0, e0, f0);
+      e0 = gap_next<Linear>(gaps, h0, e0);
+      const V f1 = gap_next<Linear>(gaps, h0, f0);
+      h1 = dp_cell(h_diag1, substitution1, e1, f1);
+      e1 = gap_next<Linear>(gaps, h1, e1);
+      if constexpr (!Linear)
+        hn::StoreU(gap_next<Linear>(gaps, h1, f1), d, tile_at<Score>(f_state, column));
+      if constexpr (TRACKED<Score>) {
+        hn::StoreU(h0, d, tile_at<Score>(h_mid, column));
+        running0 = hn::Max(running0, h0);
+        running1 = hn::Max(running1, h1);
+      }
+      hn::StoreU(h1, d, tile_at<Score>(h_up_tile, column));
+      h_diag0 = h_up;
+      h_diag1 = h0;
+    }
+    if constexpr (TRACKED<Score>) {
+      const V index = hn::Set(d, static_cast<Score>(block / BEST_BLOCK));
+      low0 = hn::IfThenElse(hn::Gt(running0, snapshot0), index, low0);
+      low1 = hn::IfThenElse(hn::Gt(running1, snapshot1), index, low1);
+      snapshot0 = running0;
+      snapshot1 = running1;
+    }
   }
 
   hn::StoreU(h0, d, tile_at<Score>(s.h_edge, row));
@@ -1514,6 +1540,16 @@ HWY_INLINE void interseq_row_pair(Interseq<Score, Linear, Chains> &s, usize row)
     hn::StoreU(e1, d, tile_at<Score>(s.e_edge, row + 1));
   }
   s.h_diag[0] = h1_edge;
+  if constexpr (TRACKED<Score>) {
+    // The rows commit in order so the smaller query end wins a tie: the first row from its own
+    // cells, then the second row from the cells that passed the first row's maximum.
+    s.tracker.running[0] = running0;
+    s.tracker.low[0] = low0;
+    interseq_commit<1>(s, row, h_mid);
+    s.tracker.running[0] = hn::Max(running0, running1);
+    s.tracker.low[0] = low1;
+    interseq_commit<1>(s, row + 1, h_up_tile);
+  }
 }
 
 template <typename Score, bool Linear, usize Chains>
@@ -1549,11 +1585,11 @@ void interseq_rows(Interseq<Score, Linear, Chains> &s) {
       interseq_row<Chains>(s, row);
     return;
   }
-  if (!TRACKED<Score> && !mode_offers_right(s.dp.mode)) {
+  if (!mode_offers_right(s.dp.mode)) {
     usize row = 1;
-    for (; row + 1 <= s.rows; row += 2)
+    for (; row + 1 <= s.rows && !interseq_given_up(s); row += 2)
       interseq_row_pair(s, row);
-    if (row <= s.rows)
+    if (row <= s.rows && !interseq_given_up(s))
       interseq_row<1>(s, row);
     return;
   }
