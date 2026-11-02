@@ -30,6 +30,7 @@ struct Run {
   BatchPlan plan;
   std::vector<AlignResult> results;
   std::vector<QueryWork> work;
+  std::vector<ByteHint> hints;
 };
 
 struct Worker {
@@ -63,7 +64,8 @@ static void worker_score(Run &run, Worker &worker, usize batch_index) {
               run.scoring,
               run.config.mode,
               &worker.arena,
-              worker.scores);
+              worker.scores,
+              &run.hints[batch.query.value]);
 
   AlignResult &result = run.results[batch_index];
   for (usize index = 0; index < worker.targets.size(); ++index) {
@@ -257,6 +259,7 @@ void run_align(const SeqStore &queries,
       .plan = std::move(plan),
       .results = std::vector<AlignResult>(batch_count),
       .work = std::vector<QueryWork>(seq_count(queries)),
+      .hints = std::vector<ByteHint>(seq_count(queries)),
   });
   for (usize query = 0; query < seq_count(queries); ++query)
     run->work[query].remaining =

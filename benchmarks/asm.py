@@ -18,7 +18,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "benchmark-results"
 FUNCTION = re.compile(r"^[0-9a-f]+ <(.*)>:$")
 INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
-KERNEL = re.compile(r"(N_\w+)::kernel_(\w+)<((?:unsigned )?(?:short|int)), (true|false)(?:, (\d+)ul)?>")
+KERNEL = re.compile(r"(N_\w+)::kernel_(\w+)<((?:unsigned )?(?:short|int)|signed char), (true|false)(?:, (\d+)ul)?>")
 BRANCH_TARGET = re.compile(r"^(?:0x)?([0-9a-f]+)")
 SHUFFLES = ("vperm", "vpalignr", "vpshuf", "vpunpck", "vinserti", "vextracti", "vpslldq", "vpsrldq", "vpbroadcast",
             "vpmovzx", "vpmovsx", "vpack", "vpblend", "vblend", "vpermq", "vshuf", "vpinsr", "vpextr")
@@ -179,7 +179,7 @@ def main():
         # Local mode runs on the signed type and tracks every cell; the other modes share the
         # unsigned instantiation.
         mode = "edge" if width.startswith("unsigned") else "local"
-        width = {"short": "i16", "int": "i32"}[width.split()[-1]]
+        width = {"char": "i8", "short": "i16", "int": "i32"}[width.split()[-1]]
         if chains:
             kernel = f"{kernel}{chains}"
         gaps = "linear" if linear == "true" else "affine"

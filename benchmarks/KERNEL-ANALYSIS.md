@@ -278,3 +278,77 @@ for the next pass; neither changes the planner's choices.
 Line count: `simd.cpp` is 1,990 lines, up from 1,550. The kernels did not shrink: the state
 structs, setup functions and designated initialisers cost what the inlined lambdas saved. The
 gain is where a reader finds the math: each body is 30 to 40 lines and the dispatch 20.
+
+## Performance pass (2026-10-22 to 27)
+
+Each item below was measured on one Zen 3 core (cpu 9, 3 repetitions) and gate-clean against the
+cross-layout 32-bit references before it was kept. Rejected variants are listed with their numbers.
+
+1. **Interseq target profile.** One stream of byte scores per query base over the batch, widened
+   on load (`vpmovsxbw`, shuffle pipe), replaces the per-cell shuffle and multiply-add: the body
+   drops from 41 to 32 instructions per 4 vectors (6.8 to 6.0 cycles by llvm-mca). uniform_2048
+   global linear 26.2 to 30.9, local linear 19.6 to 22.4, global affine 18.0 to 20.0. Profile rows
+   sit one column apart from a multiple of the row length so the four base rows do not share L1
+   sets. A 16-bit profile was measured first: the same gain at 2048 and nothing at 8192, so the
+   byte form stayed for its half footprint.
+2. **"Interseq is slow on long sequences" was a dataset-shape effect.** Throughput fell with
+   length at a fixed per-strip working set (2048: 30.9, 4096: 22.7, 8192: 11.5). Counters showed
+   2.3x the instructions per cell, not misses; `perf record` by address resolved the hot loop to
+   `kernel_interseq<..., 1>`: long_uniform has 8 targets and uniform_4096 16, so one chain ran
+   with no second recurrence in flight (and half the lanes padded at 8192). Fix:
+   `interseq_row_pair` runs two query rows per pass when a single chain is active, the second
+   row's recurrence going through F from the first row's cells in registers. 30 instructions and
+   6.0 cycles per 4 vectors, half the tile traffic of two chains. uniform_4096 global linear 22.7
+   to 33.2, global affine 15.3 to 20.6; long_uniform 11.5 to 16.8 with half the lanes padded.
+   Modes that offer the right edge keep the one-row pass (the first row never reaches a tile),
+   as does local mode.
+3. **Striped row blocks.** Query rows are processed in blocks of STRIPED_BLOCK_ROWS (2048) so the
+   stripes stay in L1 for long queries, with the bottom row carried per column as in scan. The F
+   leaving a block's bottom row is exact: it is the last lane of the lane prefix (`stripe_prefix`,
+   now shared with scan) over the F each lane computed from its own rows in the main pass, since
+   any correction lazy-F applies inside the last lane is a continuation of the same chain. Two
+   traps on the way, both found by measurement: a per-target O(extent) boundary fill (35 % on
+   query_short, 6 % at 2048; boundaries are now built once per call) and stripe strides at 4 KiB
+   multiples aliasing in L1 (pitch is the stripe plus one cache line). long_uniform global linear
+   18.5 to 28.6, uniform_4096 16.2 to 28.7, uniform_2048 27.4 to 28.9, skewed_lengths 21.8 to
+   25.5. Two chains for affine were measured and rejected (uniform_2048 global affine 9.0 to 7.6);
+   affine stays one chain. Striped affine on multi-block queries remains about 15 % under the
+   single-stripe version (long_uniform 8.2 to 6.8) and is unexplained; the planner no longer
+   sends affine to striped except sparse local batches.
+4. **8-bit local pass.** Local interseq batches run first with `i8` scores (32 lanes, the same
+   signed-floor model, ceiling 127 - match); lanes that saturate are redone through the existing
+   SATURATED path. The byte body is 36 instructions and 6.0 cycles per 4 vectors of 32 lanes.
+   Where scores fit, it pays twice: query_long local affine 16.4 to 32.3, query_short 13.4 to
+   22.8. Where they do not it costs the probe: with the default schemes random 2048-mers score
+   about 900 (linear 2/-1/-2) and 470 (affine -5/-1) locally, so every lane of a uniform batch
+   saturates. Two measures recover that: the kernel abandons the byte pass once more than half
+   the lanes have saturated (checked on the commit path, so a linear-phase batch wastes only
+   the rows until the ceiling), and a per-query `ByteHint` drops bytes for later batches after
+   one that saturated. uniform_2048 local linear: 22.4 at 16 bits, 18.9 with an unconditional
+   probe, 21.8 with the abort; identity_99 local linear 16.0 to 24.8.
+5. **Planner.** Interseq wins every dense cell now, global linear included; striped keeps sparse
+   batches, where interseq pays for padding lanes, except affine outside local mode, where
+   striped's lazy-F costs more than the padding (skewed global affine: interseq 12.5, striped
+   6.1). `automatic` matches the best kernel in every measured cell.
+
+GCUPS, one Zen 3 core, start of the pass / end:
+
+| case | interseq | striped | scan | antidiagonal | automatic |
+|---|---|---|---|---|---|
+| uniform_2048 global linear | 26.2 / 30.9 | 27.4 / 28.9 | 10.7 / 10.7 | 15.2 / 15.0 | 31.0 |
+| uniform_2048 global affine | 18.0 / 20.0 | 9.0 / 8.9 | 7.6 / 7.6 | 10.5 / 10.6 | 20.1 |
+| uniform_2048 local linear | 19.6 / 21.8 | 16.9 / 17.1 | 9.3 / 9.3 | 11.6 / 11.8 | 21.8 |
+| uniform_2048 local affine | 14.4 / 15.0 | 11.7 / 11.5 | 7.1 / 7.1 | 9.3 / 9.4 | 15.0 |
+| uniform_4096 global linear | 22.7 / 33.2 | 16.2 / 28.7 | | | 33.1 |
+| uniform_4096 global affine | 15.3 / 20.6 | 9.2 / 7.9 | | | 20.5 |
+| long_uniform global linear | 11.5 / 16.8 | 18.5 / 28.6 | 10.8 / 10.7 | 14.0 / 14.0 | 28.7 |
+| long_uniform global affine | 7.7 / 10.4 | 8.2 / 6.8 | 7.6 / 7.6 | 8.3 / 8.2 | 10.4 |
+| long_uniform local linear | 10.8 / 10.8 | 14.9 / 21.7 | 10.1 / 10.1 | 12.2 / 12.2 | 21.7 |
+| skewed_lengths global linear | 14.6 / 20.1 | 21.8 / 25.5 | 10.0 / 10.0 | 14.7 / 14.7 | 25.7 |
+| skewed_lengths local affine | 8.8 / 9.0 | 11.3 / 10.7 | 6.9 / 7.0 | 8.7 / 8.8 | 10.8 |
+| query_long local affine | 16.4 / 32.4 | 11.4 / 12.7 | | | 32.4 |
+| query_short local affine | 13.4 / 22.7 | 6.4 / 6.0 | | | 22.7 |
+
+Open items, in order of expected value: striped affine on multi-block queries (15 %); a two-row
+pass for local mode (needs the first row in a second tile for the endpoint search); the two
+unsigned compares emulated on AVX2 in lazy-F; and the byte pass for striped on short queries.

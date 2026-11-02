@@ -51,6 +51,7 @@ constexpr u16 PAD_KEY = BIAS_SLOT | (BIAS_SLOT << 8);
 constexpr i32 SATURATED = std::numeric_limits<i32>::max();
 constexpr usize BEST_BLOCK = 16;
 constexpr usize SCAN_BLOCK_ROWS = 1024;
+constexpr usize STRIPED_BLOCK_ROWS = 2048;
 constexpr usize STRIP_BYTES = 24 * 1024;
 
 // Local mode is the only mode that looks at every cell: for its endpoint and for the ceiling.
@@ -74,11 +75,6 @@ struct Dp {
   using V = hn::Vec<D>;
   using DU = hn::RebindToUnsigned<D>;
   using VU = hn::Vec<DU>;
-  using DK = hn::Rebind<u16, D>;
-  using VK = hn::Vec<DK>;
-  // A table row is a 128-bit block repeated across the full vector width.
-  using DB = hn::Repartition<u8, D>;
-  using VB = hn::Vec<DB>;
 
   Mode mode;
   Scoring scoring;
@@ -213,15 +209,22 @@ HWY_INLINE u16 dp_key(Base base) {
   return static_cast<u16>(base.value | (BIAS_SLOT << 8));
 }
 
+// Keys are 16-bit whatever the score width; a table row is a 128-bit block repeated across
+// the full vector width.
 template <typename Score>
-HWY_INLINE typename Dp<Score>::VB dp_row(const Dp<Score> &dp, u8 base) {
-  return hn::LoadDup128(typename Dp<Score>::DB{}, dp.table.data() + base * 16);
+using KeyTag = hn::Rebind<u16, hn::ScalableTag<Score>>;
+template <typename Score>
+using RowTag = hn::Repartition<u8, hn::ScalableTag<Score>>;
+
+template <typename Score>
+HWY_INLINE hn::Vec<RowTag<Score>> dp_row(const Dp<Score> &dp, u8 base) {
+  return hn::LoadDup128(RowTag<Score>{}, dp.table.data() + base * 16);
 }
 
 template <typename Score>
-HWY_INLINE typename Dp<Score>::V dp_lookup(typename Dp<Score>::VB row,
-                                           typename Dp<Score>::VK keys) {
-  using DK = typename Dp<Score>::DK;
+HWY_INLINE typename Dp<Score>::V dp_lookup(hn::Vec<RowTag<Score>> row,
+                                           hn::Vec<KeyTag<Score>> keys) {
+  using DK = KeyTag<Score>;
   const typename Dp<Score>::D d;
   const hn::Rebind<i16, DK> d16;
   const hn::Repartition<i8, DK> d8;
@@ -344,6 +347,28 @@ HWY_INLINE void stripe_offer(const Dp<Score> &dp,
   }
 }
 
+// The striped layout holds query positions `lane * segments + segment`. Given, per lane, the F
+// leaving its last row computed from its own rows, a prefix maximum over the lanes yields the
+// F leaving each lane with every lane above it accounted for: a gap crossing a whole lane
+// pays `step` per row. Striped and scan both settle the column gap with it.
+template <typename Score>
+HWY_INLINE typename Dp<Score>::V stripe_prefix(typename Dp<Score>::V leaving,
+                                               usize segments,
+                                               i64 step) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  const usize lanes = hn::Lanes(d);
+  const i64 highest = std::numeric_limits<Score>::max();
+  for (usize distance = 1; distance < lanes; distance *= 2) {
+    const auto penalty =
+        static_cast<Score>(std::min(step * static_cast<i64>(segments * distance), highest));
+    V shifted = gap_by<Score>(hn::SlideUpLanes(d, leaving, distance), penalty);
+    shifted = hn::IfThenElse(hn::FirstN(d, distance), hn::Zero(d), shifted);
+    leaving = hn::Max(leaving, shifted);
+  }
+  return leaving;
+}
+
 usize longest(Seqs targets) {
   usize result = 0;
   for (const Seq target : targets)
@@ -357,73 +382,133 @@ usize longest(Seqs targets) {
 // Lanes hold query positions `lane * segments + segment`; one step is one target position (a
 // column) over every segment, so the stripe is the work-group and a segment the work-item. F
 // is carried in a register down the segments and settled afterwards by lazy-F passes. Two
-// targets run as chains for linear gaps so their recurrences overlap; with affine state the
-// paired working set leaves L1, so affine runs one chain.
+// targets run as chains so their recurrences overlap. Query rows are processed in blocks of
+// STRIPED_BLOCK_ROWS so the stripes stay in L1 for long queries; a block's bottom row reaches
+// the next block through `boundary` (H) and `boundary_gap` (F), one entry per column, exactly
+// as in the scan kernel.
 
 template <typename Score, bool Linear>
 struct Striped {
   Dp<Score> dp;
-  usize rows;
+  Seq query;
   usize lanes;
-  usize segments;
   usize values;
-  usize bottom;
+  usize pitch;
+  usize blocks;
+  i64 step;
   const Score *profile;
   const Score *initial;
+  const Score *target_boundary;
+  const Score *target_boundary_gap;
   Score *h_prev[2];
   Score *h_next[2];
   Score *e_state[2];
+  Score *boundary[2];
+  Score *boundary_gap[2];
   Seq target[2];
   Best<Score> best[2];
   bool saturated[2];
+  Score top_left[2];
+  usize block;
+  usize query_begin;
+  usize query_rows;
+  usize segments;
+  usize bottom;
 };
 
 template <typename Score, bool Linear>
 Striped<Score, Linear> striped_setup(
     Seq query, Seqs targets, Scoring scoring, Mode mode, Arena *arena) {
   const usize lanes = hn::Lanes(typename Dp<Score>::D{});
-  const usize segments = (query.size() + lanes - 1) / lanes;
-  const usize values = segments * lanes;
-  // The query profile: one stripe of substitution scores per target base, so a column's
-  // substitution is a load folded into its add.
-  Score *profile = arena_push<Score>(arena, 16 * values);
-  Score *initial = arena_push<Score>(arena, values);
-  Score *buffers = arena_push<Score>(arena, 6 * values);
+  const usize values = ((std::min(query.size(), STRIPED_BLOCK_ROWS) + lanes - 1) / lanes) * lanes;
+  const usize blocks = (query.size() + STRIPED_BLOCK_ROWS - 1) / STRIPED_BLOCK_ROWS;
+  const usize extent = longest(targets);
+  // Stripes are allocated one cache line apart from a multiple of the stripe size, so the
+  // stripes and profile rows a column touches do not share L1 sets.
+  const usize pitch = values + 64 / sizeof(Score);
+  // The query profile: one stripe of substitution scores per target base and block, so a
+  // column's substitution is a load folded into its add.
+  Score *profile = arena_push<Score>(arena, 16 * blocks * pitch);
+  std::fill_n(profile, 16 * blocks * pitch, Score{0});
+  for (usize block = 0; block < blocks; ++block) {
+    const usize begin = block * STRIPED_BLOCK_ROWS;
+    const usize block_rows = std::min(STRIPED_BLOCK_ROWS, query.size() - begin);
+    const usize segments = (block_rows + lanes - 1) / lanes;
+    for (usize segment = 0; segment < segments; ++segment)
+      for (usize lane = 0; lane < lanes; ++lane) {
+        const usize local = lane * segments + segment;
+        if (local < block_rows)
+          for (usize base = 0; base < 16; ++base)
+            profile[(base * blocks + block) * pitch + segment * lanes + lane] =
+                static_cast<Score>(dp_substitution(scoring, query[begin + local].value, base));
+      }
+  }
+  Score *buffers = arena_push<Score>(arena, 6 * pitch);
+  Score *edges = arena_push<Score>(arena, 4 * (extent + 1));
   Striped<Score, Linear> s{
-      .dp = dp_make<Score>(scoring, mode, query.size(), longest(targets)),
-      .rows = query.size(),
+      .dp = dp_make<Score>(scoring, mode, query.size(), extent),
+      .query = query,
       .lanes = lanes,
-      .segments = segments,
       .values = values,
-      .bottom = (query.size() - 1) % segments * lanes + (query.size() - 1) / segments,
+      .pitch = pitch,
+      .blocks = blocks,
+      // The penalty per row a gap pays while it crosses a whole lane.
+      .step = -std::max(scoring.gap_open, scoring.gap_extend),
       .profile = profile,
-      .initial = initial,
-      .h_prev = {buffers, buffers + values},
-      .h_next = {buffers + 2 * values, buffers + 3 * values},
-      .e_state = {buffers + 4 * values, buffers + 5 * values},
+      .initial = arena_push<Score>(arena, blocks * pitch),
+      .target_boundary = arena_push<Score>(arena, extent + 1),
+      .target_boundary_gap = arena_push<Score>(arena, extent + 1),
+      .h_prev = {buffers, buffers + pitch},
+      .h_next = {buffers + 2 * pitch, buffers + 3 * pitch},
+      .e_state = {buffers + 4 * pitch, buffers + 5 * pitch},
+      .boundary = {edges, edges + (extent + 1)},
+      .boundary_gap = {edges + 2 * (extent + 1), edges + 3 * (extent + 1)},
   };
-  for (usize segment = 0; segment < segments; ++segment)
-    for (usize lane = 0; lane < lanes; ++lane) {
-      const usize position = lane * segments + segment;
-      const usize offset = segment * lanes + lane;
-      const bool inside = position < query.size();
-      initial[offset] = inside ? dp_query_boundary(s.dp, position + 1) : Score{0};
-      for (usize base = 0; base < 16; ++base)
-        profile[base * values + offset] =
-            inside ? static_cast<Score>(dp_substitution(scoring, query[position].value, base))
-                   : Score{0};
-    }
+  // Column 0 of every block and row 0 of the first block are the same for every target.
+  Score *initial = const_cast<Score *>(s.initial);
+  std::fill_n(initial, blocks * pitch, Score{0});
+  for (usize block = 0; block < blocks; ++block) {
+    const usize begin = block * STRIPED_BLOCK_ROWS;
+    const usize block_rows = std::min(STRIPED_BLOCK_ROWS, query.size() - begin);
+    const usize segments = (block_rows + lanes - 1) / lanes;
+    for (usize segment = 0; segment < segments; ++segment)
+      for (usize lane = 0; lane < lanes; ++lane) {
+        const usize local = lane * segments + segment;
+        if (local < block_rows)
+          initial[block * pitch + segment * lanes + lane] =
+              dp_query_boundary(s.dp, begin + local + 1);
+      }
+  }
+  Score *top = const_cast<Score *>(s.target_boundary);
+  Score *top_gap = const_cast<Score *>(s.target_boundary_gap);
+  for (usize position = 0; position <= extent; ++position) {
+    top[position] = dp_target_boundary(s.dp, position);
+    top_gap[position] = gap_open(s.dp.scoring, top[position]);
+  }
   return s;
 }
 
 template <typename Score, bool Linear>
 void striped_begin(Striped<Score, Linear> &s, usize chain, Seq target) {
   s.target[chain] = target;
-  std::copy_n(s.initial, s.values, s.h_next[chain]);
-  if constexpr (!Linear)
-    std::fill_n(s.e_state[chain], s.values, Score{0});
-  s.best[chain] = best_init(s.dp, s.rows, target.size());
+  s.best[chain] = best_init(s.dp, s.query.size(), target.size());
   s.saturated[chain] = false;
+}
+
+template <typename Score, bool Linear>
+void striped_block_begin(Striped<Score, Linear> &s, usize block, usize chains) {
+  s.block = block;
+  s.query_begin = block * STRIPED_BLOCK_ROWS;
+  s.query_rows = std::min(STRIPED_BLOCK_ROWS, s.query.size() - s.query_begin);
+  s.segments = (s.query_rows + s.lanes - 1) / s.lanes;
+  s.bottom = (s.query_rows - 1) % s.segments * s.lanes + (s.query_rows - 1) / s.segments;
+  for (usize chain = 0; chain < chains; ++chain) {
+    std::copy_n(s.initial + block * s.pitch, s.values, s.h_next[chain]);
+    if constexpr (!Linear)
+      std::fill_n(s.e_state[chain], s.values, Score{0});
+    // The first block starts from the target boundary; later blocks from the carried row.
+    s.top_left[chain] = block == 0 ? s.target_boundary[0] : s.boundary[chain][0];
+  }
 }
 
 // Lazy F (Farrar): push the in-column gap down the stripe while it still improves a cell
@@ -462,8 +547,8 @@ HWY_INLINE typename Dp<Score>::V striped_lazy_f(const Gaps<Score> &gaps,
   return column_best;
 }
 
-// One column for `Chains` targets starting at `base`: the recurrence down the segments, the
-// lazy-F correction, then the column's candidates.
+// One column of the block for `Chains` targets starting at `base`: the recurrence down the
+// segments, the lazy-F correction, the carry to the next block, then the column's candidates.
 template <usize Chains, typename Score, bool Linear>
 HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize base, usize column) {
   using V = typename Dp<Score>::V;
@@ -472,12 +557,14 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize base, usize colu
   const Gaps<Score> gaps = s.dp.gaps;
   const usize lanes = hn::Lanes(d);
   const usize segments = s.segments;
-  const Score top_gap = gap_open(s.dp.scoring, dp_target_boundary(s.dp, column));
-  const Score corner = dp_target_boundary(s.dp, column - 1);
+  const bool first_block = s.block == 0;
+  const bool last_block = s.block + 1 == s.blocks;
   const Score *row[Chains];
   Score *h_prev[Chains];
   Score *h_next[Chains];
   Score *e_state[Chains];
+  Score top_gap[Chains];
+  Score top[Chains];
   V h_diag[Chains];
   V f[Chains];
   V column_best[Chains];
@@ -487,10 +574,12 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize base, usize colu
     h_prev[chain] = s.h_prev[which];
     h_next[chain] = s.h_next[which];
     e_state[chain] = s.e_state[which];
-    row[chain] = s.profile + s.target[which][column - 1].value * s.values;
+    row[chain] = s.profile + (s.target[which][column - 1].value * s.blocks + s.block) * s.pitch;
+    top_gap[chain] = first_block ? s.target_boundary_gap[column] : s.boundary_gap[which][column];
+    top[chain] = first_block ? s.target_boundary[column] : s.boundary[which][column];
     const V last = hn::LoadU(d, h_prev[chain] + (segments - 1) * lanes);
-    h_diag[chain] = hn::InsertLane(hn::Slide1Up(d, last), 0, corner);
-    f[chain] = hn::InsertLane(hn::Zero(d), 0, top_gap);
+    h_diag[chain] = hn::InsertLane(hn::Slide1Up(d, last), 0, s.top_left[which]);
+    f[chain] = hn::InsertLane(hn::Zero(d), 0, top_gap[chain]);
     column_best[chain] = hn::Zero(d);
   }
 
@@ -518,37 +607,53 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize base, usize colu
   for (usize chain = 0; chain < Chains; ++chain) {
     const usize which = base + chain;
     column_best[chain] = striped_lazy_f<Linear>(
-        gaps, h_next[chain], segments, f[chain], top_gap, column_best[chain]);
+        gaps, h_next[chain], segments, f[chain], top_gap[chain], column_best[chain]);
+    s.top_left[which] = top[chain];
+    if (!last_block) {
+      // The F leaving the block's bottom row, with every lane above accounted for: the last
+      // lane of the prefix over the F each lane computed from its own rows.
+      const V leaving = stripe_prefix<Score>(f[chain], segments, s.step);
+      s.boundary_gap[which][column] = hn::ExtractLane(leaving, lanes - 1);
+      s.boundary[which][column] = h_next[chain][s.bottom];
+    }
     if constexpr (TRACKED<Score>)
       stripe_offer(s.dp,
                    column_best[chain],
                    h_next[chain],
-                   s.segments,
-                   0,
+                   segments,
+                   s.query_begin,
                    static_cast<u32>(column),
                    &s.best[which],
                    &s.saturated[which]);
-    if (mode_offers_bottom(s.dp.mode))
+    if (last_block && mode_offers_bottom(s.dp.mode))
       best_offer(&s.best[which],
                  h_next[chain][s.bottom],
-                 static_cast<u32>(s.rows),
+                 static_cast<u32>(s.query.size()),
                  static_cast<u32>(column));
+  }
+}
+
+template <typename Score, bool Linear>
+void striped_block_end(Striped<Score, Linear> &s, usize chain) {
+  // Column 0 of the next block starts from this block's bottom row against nothing.
+  s.boundary[chain][0] = dp_query_boundary(s.dp, s.query_begin + s.query_rows);
+  const auto columns = static_cast<u32>(s.target[chain].size());
+  const Score *h = s.h_next[chain];
+  for (usize offset = 0; mode_offers_right(s.dp.mode) && offset < s.segments * s.lanes; ++offset) {
+    const usize local = offset % s.lanes * s.segments + offset / s.lanes + 1;
+    if (local <= s.query_rows)
+      best_offer(&s.best[chain], h[offset], static_cast<u32>(s.query_begin + local), columns);
   }
 }
 
 template <typename Score, bool Linear>
 AlignScore striped_finish(const Striped<Score, Linear> &s, usize chain) {
   Best<Score> best = s.best[chain];
-  const auto rows = static_cast<u32>(s.rows);
-  const auto columns = static_cast<u32>(s.target[chain].size());
-  const Score *h = s.h_next[chain];
-  for (usize offset = 0; mode_offers_right(s.dp.mode) && offset < s.values; ++offset) {
-    const usize query_end = offset % s.lanes * s.segments + offset / s.lanes + 1;
-    if (query_end <= s.rows)
-      best_offer(&best, h[offset], static_cast<u32>(query_end), columns);
-  }
   if (s.dp.mode == Mode::Global)
-    best_offer(&best, h[s.bottom], rows, columns);
+    best_offer(&best,
+               s.h_next[chain][s.bottom],
+               static_cast<u32>(s.query.size()),
+               static_cast<u32>(s.target[chain].size()));
   return best_result(s.dp, best, s.saturated[chain]);
 }
 
@@ -561,6 +666,7 @@ HWY_NOINLINE void kernel_striped(Seq query,
                                  std::span<AlignScore> output) {
   const ArenaTemp frame(arena);
   Striped<Score, Linear> s = striped_setup<Score, Linear>(query, targets, scoring, mode, arena);
+  // Two targets run as chains for linear gaps; with affine state the pair leaves L1.
   constexpr usize CHAINS = Linear ? 2 : 1;
   for (usize first = 0; first < targets.size(); first += CHAINS) {
     const usize count = std::min(CHAINS, targets.size() - first);
@@ -568,16 +674,19 @@ HWY_NOINLINE void kernel_striped(Seq query,
       striped_begin(s, chain, targets[first + chain]);
     const usize shorter =
         count == 2 ? std::min(s.target[0].size(), s.target[1].size()) : s.target[0].size();
-    for (usize column = 1; column <= shorter; ++column) {
-      if (count == 2)
-        striped_column<2>(s, 0, column);
-      else
-        striped_column<1>(s, 0, column);
-    }
-    if (count == 2 && s.target[0].size() != s.target[1].size()) {
-      const usize longer = s.target[0].size() > s.target[1].size() ? 0 : 1;
+    const usize longer = count == 2 && s.target[1].size() > s.target[0].size() ? 1 : 0;
+    for (usize block = 0; block < s.blocks; ++block) {
+      striped_block_begin(s, block, count);
+      for (usize column = 1; column <= shorter; ++column) {
+        if (count == 2)
+          striped_column<2>(s, 0, column);
+        else
+          striped_column<1>(s, 0, column);
+      }
       for (usize column = shorter + 1; column <= s.target[longer].size(); ++column)
         striped_column<1>(s, longer, column);
+      for (usize chain = 0; chain < count; ++chain)
+        striped_block_end(s, chain);
     }
     for (usize chain = 0; chain < count; ++chain)
       output[first + chain] = striped_finish(s, chain);
@@ -691,26 +800,6 @@ void scan_block_begin(Scan<Score, Linear> &s, usize block) {
     }
 }
 
-// The F leaving each lane's last segment enters the next lane's first segment; a prefix maximum
-// over the lanes settles every lane at once. Returns the F entering each lane.
-template <typename Score>
-HWY_INLINE typename Dp<Score>::V scan_prefix(typename Dp<Score>::V endpoints,
-                                             usize segments,
-                                             i64 step) {
-  using V = typename Dp<Score>::V;
-  const typename Dp<Score>::D d;
-  const usize lanes = hn::Lanes(d);
-  const i64 highest = std::numeric_limits<Score>::max();
-  for (usize distance = 1; distance < lanes; distance *= 2) {
-    const auto penalty =
-        static_cast<Score>(std::min(step * static_cast<i64>(segments * distance), highest));
-    V shifted = gap_by<Score>(hn::SlideUpLanes(d, endpoints, distance), penalty);
-    shifted = hn::IfThenElse(hn::FirstN(d, distance), hn::Zero(d), shifted);
-    endpoints = hn::Max(endpoints, shifted);
-  }
-  return hn::InsertLane(hn::Slide1Up(d, endpoints), 0, Score{0});
-}
-
 // Settles segments `begin .. end` with the F carried in; `f` and `column_best` continue.
 template <bool Linear, typename Score>
 HWY_INLINE void scan_apply(const Gaps<Score> &gaps,
@@ -769,7 +858,8 @@ HWY_INLINE void scan_column(Scan<Score, Linear> &s, usize column) {
     h_diag = h_left;
   }
 
-  f = scan_prefix<Score>(f, segments, s.step);
+  // The F entering each lane is the F leaving the lane above it.
+  f = hn::InsertLane(hn::Slide1Up(d, stripe_prefix<Score>(f, segments, s.step)), 0, Score{0});
   V column_best = hn::Zero(d);
   scan_apply<Linear>(gaps, h_pass, h_next, lanes, 0, s.bottom_segment + 1, &f, &column_best);
   s.boundary_gap[column] = hn::ExtractLane(f, s.bottom_lane);
@@ -855,7 +945,7 @@ struct Antidiagonal {
   Score *f_state;
   u16 *query_keys;
   u16 *target_keys;
-  typename Dp<Score>::VB masks;
+  hn::Vec<RowTag<Score>> masks;
   Seq target;
   Score *h_prev2;
   Score *h_prev1;
@@ -920,7 +1010,7 @@ void antidiagonal_target_begin(Antidiagonal<Score, Linear> &s, Seq target) {
 template <typename Score>
 struct AntidiagonalStep {
   Gaps<Score> gaps;
-  typename Dp<Score>::VB masks;
+  hn::Vec<RowTag<Score>> masks;
   usize index;
   const u16 *query_keys;
   const u16 *target_keys;
@@ -937,7 +1027,7 @@ HWY_INLINE typename Dp<Score>::V antidiagonal_block(const AntidiagonalStep<Score
                                                     usize position) {
   using V = typename Dp<Score>::V;
   const typename Dp<Score>::D d;
-  const typename Dp<Score>::DK dk;
+  const KeyTag<Score> dk;
   const usize slot = position + hn::Lanes(d);
   const auto q = hn::LoadU(dk, a.query_keys + position - 1);
   const auto t = hn::LoadU(dk, a.target_keys + position - a.index);
@@ -1101,7 +1191,9 @@ HWY_NOINLINE void kernel_antidiagonal(Seq query,
 // across a strip of columns. Strips are sized to keep the per-strip working set in L1, and
 // `Chains` vectors of targets run per column so two recurrences are in flight. E is carried in a
 // register along the row, F lives in the strip (`f_state`), and the strip's left edge is kept
-// per row (`h_edge`, `e_edge`) so the next strip can continue from it.
+// per row (`h_edge`, `e_edge`) so the next strip can continue from it. Substitutions come from
+// a target profile: one stream of scores per query base over the batch, so a cell's
+// substitution is a load folded into its add, as in the striped kernel.
 
 template <typename Score, usize Chains>
 constexpr usize INTERSEQ_LANES = Chains * hn::MaxLanes(typename Dp<Score>::D{});
@@ -1116,6 +1208,7 @@ struct Tracker {
   typename Dp<Score>::V low[Chains];
   Score committed[INTERSEQ_LANES<Score, Chains>];
   bool saturated[INTERSEQ_LANES<Score, Chains>];
+  usize saturated_count;
 };
 
 template <typename Score, bool Linear, usize Chains>
@@ -1127,9 +1220,10 @@ struct Interseq {
   usize total;
   usize rows;
   usize extent;
+  usize row_stride;
   usize second_extent;
   usize strip;
-  Tile<u16> keys;
+  Tile<i8> profile;
   Tile<Score> h_up;
   Tile<Score> f_state;
   Tile<Score> h_edge;
@@ -1161,19 +1255,31 @@ Interseq<Score, Linear, Chains> interseq_setup(
       .total = total,
       .rows = rows,
       .extent = extent,
+      // One column more than the extent between rows, so the rows do not share L1 sets.
+      .row_stride = extent + 1,
       .second_extent = Chains == 2 && targets.size() > lanes ? longest(targets.subspan(lanes)) : 0,
       .strip = strip,
-      .keys = tile_make<u16>(arena, extent, total),
+      .profile = tile_make<i8>(arena, 16 * (extent + 1), total),
       .h_up = tile_make<Score>(arena, strip, total),
       .f_state = tile_make<Score>(arena, Linear ? 0 : strip, total),
       .h_edge = tile_make<Score>(arena, rows + 1, total),
       .e_edge = tile_make<Score>(arena, Linear ? 0 : rows + 1, total),
   };
   const Gaps<Score> gaps = s.dp.gaps;
-  std::fill_n(s.keys.data, extent * total, PAD_KEY);
-  for (usize lane = 0; lane < targets.size(); ++lane)
-    for (usize column = 0; column < targets[lane].size(); ++column)
-      tile_at<Score>(s.keys, column)[lane] = dp_key(targets[lane][column]);
+  // Only the rows for bases the query holds are built; padding lanes and columns score 0.
+  bool used[16] = {};
+  for (const Base base : query)
+    used[base.value] = true;
+  for (usize base = 0; base < 16; ++base) {
+    if (!used[base])
+      continue;
+    i8 *row = tile_at<Score>(s.profile, base * s.row_stride);
+    std::fill_n(row, extent * total, i8{0});
+    for (usize lane = 0; lane < targets.size(); ++lane)
+      for (usize column = 0; column < targets[lane].size(); ++column)
+        row[column * total + lane] =
+            dp_substitution(scoring, static_cast<u8>(base), targets[lane][column].value);
+  }
   for (usize row = 0; row <= rows; ++row)
     for (usize chain = 0; chain < Chains; ++chain) {
       const V boundary = hn::Set(d, dp_query_boundary(s.dp, row));
@@ -1237,11 +1343,13 @@ void interseq_commit(Interseq<Score, Linear, Chains> &s, usize row) {
     for (usize lane = chain * s.lanes; lane < last; ++lane) {
       if (scores[lane] < tracker.committed[lane])
         continue;
-      if (scores[lane] > s.dp.ceiling)
+      if (scores[lane] > s.dp.ceiling && !tracker.saturated[lane]) {
         tracker.saturated[lane] = true;
+        ++tracker.saturated_count;
+      }
       if (scores[lane] == tracker.committed[lane] && row >= s.best[lane].query_end)
         continue;
-      usize column = static_cast<usize>(offsets[lane]);
+      usize column = static_cast<usize>(offsets[lane]) * BEST_BLOCK;
       while (tile_at<Score>(s.h_up, column)[lane] != scores[lane])
         ++column;
       tracker.committed[lane] = scores[lane];
@@ -1260,15 +1368,16 @@ template <usize Active, typename Score, bool Linear, usize Chains>
 HWY_INLINE void interseq_row(Interseq<Score, Linear, Chains> &s, usize row) {
   using V = typename Dp<Score>::V;
   const typename Dp<Score>::D d;
-  const typename Dp<Score>::DK dk;
   // Uniforms, copied so they stay in registers (see Gaps).
   const Gaps<Score> gaps = s.dp.gaps;
-  const usize begin = s.begin;
   const usize width = s.width;
-  const Tile<u16> keys = s.keys;
   const Tile<Score> h_up_tile = s.h_up;
   const Tile<Score> f_state = s.f_state;
-  const auto profile = dp_row(s.dp, s.query[row - 1].value);
+  // Scores are kept as bytes to halve the stream; the widening load runs on the shuffle pipe.
+  const Tile<i8> profile{tile_at<Score>(s.profile, s.query[row - 1].value * s.row_stride + s.begin),
+                         s.profile.pitch};
+  const hn::Rebind<i8, typename Dp<Score>::D> d8;
+  const hn::RebindToSigned<typename Dp<Score>::D> ds;
   V h_edge[Active];
   V e[Active];
   V h[Active];
@@ -1293,8 +1402,12 @@ HWY_INLINE void interseq_row(Interseq<Score, Linear, Chains> &s, usize row) {
     HWY_UNROLL(2)
     for (usize column = block; column < block_end; ++column) {
       for (usize chain = 0; chain < Active; ++chain) {
-        const auto key = hn::LoadU(dk, tile_at<Score>(keys, begin + column, chain));
-        const V substitution = dp_lookup<Score>(profile, key);
+        V substitution;
+        if constexpr (sizeof(Score) == 1)
+          substitution = hn::LoadU(d, tile_at<Score>(profile, column, chain));
+        else
+          substitution = hn::BitCast(
+              d, hn::PromoteTo(ds, hn::LoadU(d8, tile_at<Score>(profile, column, chain))));
         const V h_up = hn::LoadU(d, tile_at<Score>(h_up_tile, column, chain));
         const V f =
             Linear ? gap_open(gaps, h_up) : hn::LoadU(d, tile_at<Score>(f_state, column, chain));
@@ -1313,7 +1426,8 @@ HWY_INLINE void interseq_row(Interseq<Score, Linear, Chains> &s, usize row) {
     if constexpr (TRACKED<Score>)
       for (usize chain = 0; chain < Active; ++chain) {
         const auto improved = hn::Gt(running[chain], snapshot[chain]);
-        low[chain] = hn::IfThenElse(improved, hn::Set(d, static_cast<Score>(block)), low[chain]);
+        low[chain] = hn::IfThenElse(
+            improved, hn::Set(d, static_cast<Score>(block / BEST_BLOCK)), low[chain]);
         snapshot[chain] = running[chain];
       }
   }
@@ -1336,6 +1450,67 @@ HWY_INLINE void interseq_row(Interseq<Score, Linear, Chains> &s, usize row) {
                static_cast<u32>(row),
                static_cast<u32>(length));
   }
+}
+
+// Two query rows per pass for a single chain outside local mode: the second row's recurrence
+// runs through F from the first row's cells, which stay in registers, so two recurrences are in
+// flight without a second vector of targets. Only the second row reaches the tiles, so modes
+// that offer the right edge take the one-row pass.
+template <typename Score, bool Linear, usize Chains>
+HWY_INLINE void interseq_row_pair(Interseq<Score, Linear, Chains> &s, usize row) {
+  using V = typename Dp<Score>::V;
+  const typename Dp<Score>::D d;
+  // Uniforms, copied so they stay in registers (see Gaps).
+  const Gaps<Score> gaps = s.dp.gaps;
+  const usize width = s.width;
+  const Tile<Score> h_up_tile = s.h_up;
+  const Tile<Score> f_state = s.f_state;
+  const Tile<i8> profile0{
+      tile_at<Score>(s.profile, s.query[row - 1].value * s.row_stride + s.begin), s.profile.pitch};
+  const Tile<i8> profile1{tile_at<Score>(s.profile, s.query[row].value * s.row_stride + s.begin),
+                          s.profile.pitch};
+  const hn::Rebind<i8, typename Dp<Score>::D> d8;
+  const hn::RebindToSigned<typename Dp<Score>::D> ds;
+  const auto substitution_at = [&](Tile<i8> profile, usize column) HWY_ATTR {
+    if constexpr (sizeof(Score) == 1)
+      return hn::LoadU(d, tile_at<Score>(profile, column));
+    else
+      return hn::BitCast(d, hn::PromoteTo(ds, hn::LoadU(d8, tile_at<Score>(profile, column))));
+  };
+  const V h0_edge = hn::LoadU(d, tile_at<Score>(s.h_edge, row));
+  const V h1_edge = hn::LoadU(d, tile_at<Score>(s.h_edge, row + 1));
+  V e0 = Linear ? gap_open(gaps, h0_edge) : hn::LoadU(d, tile_at<Score>(s.e_edge, row));
+  V e1 = Linear ? gap_open(gaps, h1_edge) : hn::LoadU(d, tile_at<Score>(s.e_edge, row + 1));
+  V h0 = h0_edge;
+  V h1 = h1_edge;
+  V h_diag0 = s.h_diag[0];
+  V h_diag1 = h0_edge;
+
+  HWY_UNROLL(2)
+  for (usize column = 0; column < width; ++column) {
+    const V substitution0 = substitution_at(profile0, column);
+    const V substitution1 = substitution_at(profile1, column);
+    const V h_up = hn::LoadU(d, tile_at<Score>(h_up_tile, column));
+    const V f0 = Linear ? gap_open(gaps, h_up) : hn::LoadU(d, tile_at<Score>(f_state, column));
+    h0 = dp_cell(h_diag0, substitution0, e0, f0);
+    e0 = gap_next<Linear>(gaps, h0, e0);
+    const V f1 = gap_next<Linear>(gaps, h0, f0);
+    h1 = dp_cell(h_diag1, substitution1, e1, f1);
+    e1 = gap_next<Linear>(gaps, h1, e1);
+    if constexpr (!Linear)
+      hn::StoreU(gap_next<Linear>(gaps, h1, f1), d, tile_at<Score>(f_state, column));
+    hn::StoreU(h1, d, tile_at<Score>(h_up_tile, column));
+    h_diag0 = h_up;
+    h_diag1 = h0;
+  }
+
+  hn::StoreU(h0, d, tile_at<Score>(s.h_edge, row));
+  hn::StoreU(h1, d, tile_at<Score>(s.h_edge, row + 1));
+  if constexpr (!Linear) {
+    hn::StoreU(e0, d, tile_at<Score>(s.e_edge, row));
+    hn::StoreU(e1, d, tile_at<Score>(s.e_edge, row + 1));
+  }
+  s.h_diag[0] = h1_edge;
 }
 
 template <typename Score, bool Linear, usize Chains>
@@ -1365,22 +1540,54 @@ HWY_NOINLINE void kernel_interseq(Seq query,
   const ArenaTemp frame(arena);
   Interseq<Score, Linear, Chains> s =
       interseq_setup<Score, Linear, Chains>(query, targets, scoring, mode, arena);
-  for (usize begin = 0; begin < s.extent; begin += s.strip) {
+  // A narrow width whose lanes mostly saturate is a wasted pass: once more than half of them
+  // have, the rest of the batch is left to the redo at the next width.
+  const auto given_up = [&] {
+    return TRACKED<Score> && 2 * s.tracker.saturated_count > targets.size();
+  };
+  for (usize begin = 0; begin < s.extent && !given_up(); begin += s.strip) {
     interseq_strip_begin(s, begin);
-    if (Chains == 2 && begin < s.second_extent)
-      for (usize row = 1; row <= s.rows; ++row)
+    if (Chains == 2 && begin < s.second_extent) {
+      for (usize row = 1; row <= s.rows && !given_up(); ++row)
         interseq_row<Chains>(s, row);
-    else
-      for (usize row = 1; row <= s.rows; ++row)
+    } else if (!TRACKED<Score> && !mode_offers_right(s.dp.mode)) {
+      usize row = 1;
+      for (; row + 1 <= s.rows; row += 2)
+        interseq_row_pair(s, row);
+      if (row <= s.rows)
         interseq_row<1>(s, row);
+    } else {
+      for (usize row = 1; row <= s.rows && !given_up(); ++row)
+        interseq_row<1>(s, row);
+    }
     interseq_strip_end(s);
   }
   for (usize lane = 0; lane < targets.size(); ++lane)
-    output[lane] = best_result(s.dp, s.best[lane], s.tracker.saturated[lane]);
+    output[lane] = best_result(s.dp, s.best[lane], given_up() || s.tracker.saturated[lane]);
 }
 
 // ---------------------------------------------------------------------------
 // Dispatch
+
+// Interseq takes two vectors of targets at a time, one chain each.
+template <typename Score, bool Linear>
+void run_interseq(Seq query,
+                  Seqs targets,
+                  Scoring scoring,
+                  Mode mode,
+                  Arena *arena,
+                  std::span<AlignScore> output) {
+  const usize lanes = hn::Lanes(hn::ScalableTag<Score>{});
+  for (usize first = 0; first < targets.size(); first += 2 * lanes) {
+    const usize count = std::min(2 * lanes, targets.size() - first);
+    const Seqs group = targets.subspan(first, count);
+    const std::span<AlignScore> result = output.subspan(first, count);
+    if (count > lanes)
+      kernel_interseq<Score, Linear, 2>(query, group, scoring, mode, arena, result);
+    else
+      kernel_interseq<Score, Linear, 1>(query, group, scoring, mode, arena, result);
+  }
+}
 
 template <typename Score, bool Linear>
 void run_kernel(Kernel kernel,
@@ -1397,19 +1604,8 @@ void run_kernel(Kernel kernel,
     return kernel_scan<Score, Linear>(query, targets, scoring, mode, arena, output);
   case Kernel::Antidiagonal:
     return kernel_antidiagonal<Score, Linear>(query, targets, scoring, mode, arena, output);
-  case Kernel::Interseq: {
-    const usize lanes = hn::Lanes(hn::ScalableTag<Score>{});
-    for (usize first = 0; first < targets.size(); first += 2 * lanes) {
-      const usize count = std::min(2 * lanes, targets.size() - first);
-      const Seqs group = targets.subspan(first, count);
-      const std::span<AlignScore> result = output.subspan(first, count);
-      if (count > lanes)
-        kernel_interseq<Score, Linear, 2>(query, group, scoring, mode, arena, result);
-      else
-        kernel_interseq<Score, Linear, 1>(query, group, scoring, mode, arena, result);
-    }
-    return;
-  }
+  case Kernel::Interseq:
+    return run_interseq<Score, Linear>(query, targets, scoring, mode, arena, output);
   case Kernel::Automatic:
     break;
   }
@@ -1448,6 +1644,20 @@ void simd_score(Kernel kernel,
   if (local)
     return run_width<i32>(kernel, query, targets, scoring, mode, arena, output);
   return run_width<u32>(kernel, query, targets, scoring, mode, arena, output);
+}
+
+// Local mode in bytes: interseq only, twice the lanes, every lane that passes the ceiling
+// redone at 16 bits by the caller.
+void simd_score_bytes(Seq query,
+                      Seqs targets,
+                      Scoring scoring,
+                      Mode mode,
+                      Arena *arena,
+                      std::span<AlignScore> output) {
+  if (scoring.gap_open == scoring.gap_extend)
+    run_interseq<i8, true>(query, targets, scoring, mode, arena, output);
+  else
+    run_interseq<i8, false>(query, targets, scoring, mode, arena, output);
 }
 
 // ---------------------------------------------------------------------------
@@ -1762,22 +1972,21 @@ HWY_AFTER_NAMESPACE();
 namespace actoralign {
 
 HWY_EXPORT(simd_score);
+HWY_EXPORT(simd_score_bytes);
 HWY_EXPORT(simd_trace_fill);
 
 static constexpr i32 SATURATED = std::numeric_limits<i32>::max();
 static constexpr usize INITIAL_BAND = 63;
 
-void score_batch_as(Kernel kernel,
-                    bool narrow,
-                    Seq query,
-                    Seqs targets,
-                    Scoring scoring,
-                    Mode mode,
-                    Arena *arena,
-                    std::span<AlignScore> output) {
-  HWY_DYNAMIC_DISPATCH(simd_score)(kernel, narrow, query, targets, scoring, mode, arena, output);
-  if (!narrow)
-    return;
+// Lanes that passed their width's ceiling are redone at the next width.
+static void redo_saturated(Kernel kernel,
+                           bool narrow,
+                           Seq query,
+                           Seqs targets,
+                           Scoring scoring,
+                           Mode mode,
+                           Arena *arena,
+                           std::span<AlignScore> output) {
   std::vector<usize> saturated;
   for (usize index = 0; index < targets.size(); ++index)
     if (output[index].score == SATURATED)
@@ -1788,9 +1997,22 @@ void score_batch_as(Kernel kernel,
   for (const usize index : saturated)
     subset.push_back(targets[index]);
   std::vector<AlignScore> scores(saturated.size());
-  score_batch_as(kernel, false, query, subset, scoring, mode, arena, scores);
+  score_batch_as(kernel, narrow, query, subset, scoring, mode, arena, scores);
   for (usize position = 0; position < saturated.size(); ++position)
     output[saturated[position]] = scores[position];
+}
+
+void score_batch_as(Kernel kernel,
+                    bool narrow,
+                    Seq query,
+                    Seqs targets,
+                    Scoring scoring,
+                    Mode mode,
+                    Arena *arena,
+                    std::span<AlignScore> output) {
+  HWY_DYNAMIC_DISPATCH(simd_score)(kernel, narrow, query, targets, scoring, mode, arena, output);
+  if (narrow)
+    redo_saturated(kernel, false, query, targets, scoring, mode, arena, output);
 }
 
 void score_batch(Kernel kernel,
@@ -1799,7 +2021,8 @@ void score_batch(Kernel kernel,
                  Scoring scoring,
                  Mode mode,
                  Arena *arena,
-                 std::span<AlignScore> output) {
+                 std::span<AlignScore> output,
+                 ByteHint *hint) {
   usize extent = 0;
   usize bases = 0;
   for (const Seq target : targets) {
@@ -1809,6 +2032,24 @@ void score_batch(Kernel kernel,
   const bool narrow = score_fits_i16(query.size(), extent, scoring, mode);
   if (kernel == Kernel::Automatic)
     kernel = kernel_select(query.size(), targets.size(), extent, bases, scoring, mode);
+  // Local scores of unrelated sequences fit a byte, so a local interseq batch tries bytes
+  // first and redoes the lanes that saturated. The byte pass costs about half a 16-bit pass,
+  // so it pays while fewer than half the lanes saturate; a query whose batch saturates more
+  // than that drops bytes for the rest of its batches through `hint`.
+  const bool bytes =
+      mode == Mode::Local && kernel == Kernel::Interseq && narrow &&
+      (hint == nullptr || hint->state.load(std::memory_order_relaxed) != BYTES_DROPPED);
+  if (bytes) {
+    HWY_DYNAMIC_DISPATCH(simd_score_bytes)(query, targets, scoring, mode, arena, output);
+    usize saturated = 0;
+    for (const AlignScore &score : output)
+      saturated += score.score == SATURATED;
+    if (hint != nullptr)
+      hint->state.store(2 * saturated > targets.size() ? BYTES_DROPPED : BYTES_KEPT,
+                        std::memory_order_relaxed);
+    redo_saturated(kernel, true, query, targets, scoring, mode, arena, output);
+    return;
+  }
   score_batch_as(kernel, narrow, query, targets, scoring, mode, arena, output);
 }
 

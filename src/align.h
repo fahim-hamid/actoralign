@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <vector>
 
 #include "seq.h"
@@ -118,13 +119,22 @@ Kernel kernel_select(usize query_len,
                      Scoring scoring,
                      Mode mode);
 
+// What a query has learned about scoring its local batches in bytes (see score_batch).
+constexpr u8 BYTES_UNTRIED = 0;
+constexpr u8 BYTES_KEPT = 1;
+constexpr u8 BYTES_DROPPED = 2;
+struct ByteHint {
+  std::atomic<u8> state{BYTES_UNTRIED};
+};
+
 void score_batch(Kernel kernel,
                  Seq query,
                  Seqs targets,
                  Scoring scoring,
                  Mode mode,
                  Arena *arena,
-                 std::span<AlignScore> output);
+                 std::span<AlignScore> output,
+                 ByteHint *hint = nullptr);
 void score_batch_as(Kernel kernel,
                     bool narrow,
                     Seq query,

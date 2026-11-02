@@ -37,11 +37,12 @@ Kernel kernel_select(usize query_len,
   const double occupancy =
       static_cast<double>(target_bases) / (static_cast<double>(physical) * target_extent);
   const double threshold = narrow ? (linear ? 0.5859375 : 0.4296875) : (linear ? 0.725 : 0.5);
-  // Striped wins global linear outright and every sparse batch; interseq wins full batches
-  // whenever lazy-F corrections or the local floor cost striped its edge.
+  // Interseq wins every full batch; striped wins sparse ones, where interseq pays for its
+  // padding lanes, except with affine gaps outside local mode, where striped's lazy-F cost
+  // outweighs the padding.
   const bool dense = occupancy >= threshold;
-  const bool plain = linear && mode != Mode::Local;
-  return dense && !plain ? Kernel::Interseq : Kernel::Striped;
+  const bool sparse_affine = !linear && mode != Mode::Local;
+  return dense || sparse_affine ? Kernel::Interseq : Kernel::Striped;
 }
 
 BatchPlan batch_plan_make(const SeqStore &queries,
@@ -69,6 +70,9 @@ BatchPlan batch_plan_make(const SeqStore &queries,
       const usize longest = length_at(begin);
       const bool narrow = score_fits_i16(query_len, longest, scoring, config.mode);
       usize width = batch_width(narrow);
+      // Local batches start in bytes, twice the lanes (see score_batch).
+      if (config.mode == Mode::Local && narrow)
+        width *= 2;
       if (config.max_batch != 0)
         width = std::min(width, config.max_batch);
       const usize end = std::min(plan.order.size(), begin + width);

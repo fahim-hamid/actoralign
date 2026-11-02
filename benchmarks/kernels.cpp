@@ -35,6 +35,7 @@ struct Prepared {
   Kernel kernel;
   std::vector<Seq> targets;
   usize first;
+  usize query_index;
 };
 
 static std::vector<Prepared> prepare(const Case &c) {
@@ -42,8 +43,11 @@ static std::vector<Prepared> prepare(const Case &c) {
   if (c.lib) {
     const std::vector<Seq> targets = dataset_targets(*c.dataset);
     for (usize index = 0; index < seq_count(c.dataset->queries); ++index)
-      prepared.push_back(
-          {seq_get(c.dataset->queries, SeqId{static_cast<u32>(index)}), c.kernel, targets, 0});
+      prepared.push_back({seq_get(c.dataset->queries, SeqId{static_cast<u32>(index)}),
+                          c.kernel,
+                          targets,
+                          0,
+                          index});
     return prepared;
   }
   const BatchPlan plan =
@@ -52,8 +56,11 @@ static std::vector<Prepared> prepare(const Case &c) {
                       c.scoring,
                       {.mode = c.mode, .kernel = c.kernel, .max_batch = c.max_batch});
   for (const Batch &batch : plan.batches) {
-    Prepared &item = prepared.emplace_back(
-        seq_get(c.dataset->queries, batch.query), batch.kernel, std::vector<Seq>{}, batch.begin);
+    Prepared &item = prepared.emplace_back(seq_get(c.dataset->queries, batch.query),
+                                           batch.kernel,
+                                           std::vector<Seq>{},
+                                           batch.begin,
+                                           batch.query.value);
     for (usize position = batch.begin; position < batch.end; ++position)
       item.targets.push_back(seq_get(c.dataset->targets, plan.order[position]));
   }
@@ -64,13 +71,14 @@ static void score_prepared(const Case &c,
                            const Prepared &item,
                            Arena *arena,
                            std::span<AlignScore> scores,
-                           std::vector<i32> *lib_scores) {
+                           std::vector<i32> *lib_scores,
+                           ByteHint *hint) {
   if (c.lib) {
     c.lib->score(item.query, item.targets, c.scoring, c.mode, lib_scores);
     return;
   }
   if (c.width == Width::Auto)
-    score_batch(item.kernel, item.query, item.targets, c.scoring, c.mode, arena, scores);
+    score_batch(item.kernel, item.query, item.targets, c.scoring, c.mode, arena, scores, hint);
   else
     score_batch_as(item.kernel,
                    c.width == Width::I16,
@@ -92,9 +100,11 @@ static void run(benchmark::State &state, const Case *c) {
   Cigar cigar;
   Arena arena;
   u64 traced = 0;
+  // One byte hint per query, as the runtime keeps it.
+  std::vector<ByteHint> hints(seq_count(c->dataset->queries));
   for (auto _ : state) {
     for (const Prepared &item : prepared) {
-      score_prepared(*c, item, &arena, scores, &lib_scores);
+      score_prepared(*c, item, &arena, scores, &lib_scores, &hints[item.query_index]);
       benchmark::DoNotOptimize(scores.data());
       benchmark::DoNotOptimize(lib_scores.data());
       if (!c->trace)
@@ -271,9 +281,10 @@ static bool validate(const std::vector<Case> &cases, const std::regex &filter) {
     usize mismatches = 0;
     std::vector<AlignScore> scores;
     std::vector<i32> lib_scores;
+    std::vector<ByteHint> hints(seq_count(c.dataset->queries));
     for (const Prepared &item : prepare(c)) {
       scores.resize(item.targets.size());
-      score_prepared(c, item, &arena, scores, &lib_scores);
+      score_prepared(c, item, &arena, scores, &lib_scores, &hints[item.query_index]);
       const usize query = static_cast<usize>(item.query.data() - c.dataset->queries.bases.data());
       const usize query_index = std::ranges::upper_bound(c.dataset->queries.seq_offsets, query) -
                                 c.dataset->queries.seq_offsets.begin() - 1;
