@@ -48,8 +48,7 @@ namespace hn = hwy::HWY_NAMESPACE;
 
 constexpr i32 SATURATED = std::numeric_limits<i32>::max();
 constexpr usize BEST_BLOCK = 16;
-constexpr usize SCAN_BLOCK_ROWS = 1024;
-constexpr usize STRIPED_BLOCK_ROWS = 2048;
+constexpr usize STRIPE_BLOCK_BYTES = 4096;
 constexpr usize STRIP_BYTES = 24 * 1024;
 
 // Local mode is the only mode that looks at every cell: for its endpoint and for the ceiling.
@@ -260,6 +259,135 @@ AlignScore best_result(const Dp<Score> &dp, Best<Score> best, bool saturated) {
           static_cast<i32>(static_cast<i64>(best.score) - static_cast<i64>(dp.bias))};
 }
 
+usize longest(Seqs targets) {
+  usize result = 0;
+  for (const Seq target : targets)
+    result = std::max(result, target.size());
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// The striped layout (striped and scan kernels)
+//
+// Lanes hold query positions `lane * segments + segment` of a block of query rows; one step is
+// one target position (a column) over every segment, so the stripe is the work-group and a
+// segment the work-item. Blocks of STRIPE_BLOCK_BYTES keep the stripes in L1 for long queries;
+// a block's bottom row reaches the next block through `boundary` (H) and `boundary_gap` (F),
+// one entry per column, and column 0 of the next block is the query boundary at the block's
+// bottom.
+
+// Built once per call: the query profile, one stripe of substitution scores per target base
+// and block so a column's substitution is a load folded into its add; column 0 of every
+// block; and row 0 of the first block with the gap opened from it.
+template <typename Score>
+struct Stripes {
+  usize block_rows;
+  usize values;
+  usize pitch;
+  usize blocks;
+  i64 step;
+  const Score *profile;
+  const Score *initial;
+  const Score *target_boundary;
+  const Score *target_boundary_gap;
+};
+
+template <typename Score>
+Stripes<Score> stripes_make(const Dp<Score> &dp, Seq query, usize extent, Arena *arena) {
+  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
+  const usize block_rows = STRIPE_BLOCK_BYTES / sizeof(Score);
+  const usize values = ((std::min(query.size(), block_rows) + lanes - 1) / lanes) * lanes;
+  const usize blocks = (query.size() + block_rows - 1) / block_rows;
+  // Stripes are allocated one cache line apart from a multiple of the stripe size, so the
+  // stripes and profile rows a column touches do not share L1 sets.
+  const usize pitch = values + 64 / sizeof(Score);
+  Score *profile = arena_push<Score>(arena, 16 * blocks * pitch);
+  Score *initial = arena_push<Score>(arena, blocks * pitch);
+  std::fill_n(profile, 16 * blocks * pitch, Score{0});
+  std::fill_n(initial, blocks * pitch, Score{0});
+  for (usize block = 0; block < blocks; ++block) {
+    const usize begin = block * block_rows;
+    const usize rows = std::min(block_rows, query.size() - begin);
+    const usize segments = (rows + lanes - 1) / lanes;
+    for (usize segment = 0; segment < segments; ++segment)
+      for (usize lane = 0; lane < lanes; ++lane) {
+        const usize local = lane * segments + segment;
+        if (local >= rows)
+          continue;
+        const usize offset = segment * lanes + lane;
+        initial[block * pitch + offset] = dp_query_boundary(dp, begin + local + 1);
+        for (usize base = 0; base < 16; ++base)
+          profile[(base * blocks + block) * pitch + offset] =
+              static_cast<Score>(dp_substitution(dp.scoring, query[begin + local].value, base));
+      }
+  }
+  Score *top = arena_push<Score>(arena, extent + 1);
+  Score *top_gap = arena_push<Score>(arena, extent + 1);
+  for (usize position = 0; position <= extent; ++position) {
+    top[position] = dp_target_boundary(dp, position);
+    top_gap[position] = gap_open(dp.scoring, top[position]);
+  }
+  return Stripes<Score>{
+      .block_rows = block_rows,
+      .values = values,
+      .pitch = pitch,
+      .blocks = blocks,
+      // The penalty per row a gap pays while it crosses a whole lane.
+      .step = -std::max(dp.scoring.gap_open, dp.scoring.gap_extend),
+      .profile = profile,
+      .initial = initial,
+      .target_boundary = top,
+      .target_boundary_gap = top_gap,
+  };
+}
+
+// One block of query rows; `bottom` is the element holding the block's last row.
+struct StripeBlock {
+  usize index;
+  usize query_begin;
+  usize query_rows;
+  usize segments;
+  usize bottom_segment;
+  usize bottom_lane;
+  usize bottom;
+};
+
+template <typename Score>
+StripeBlock stripe_block(const Stripes<Score> &stripes, Seq query, usize index) {
+  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
+  const usize query_begin = index * stripes.block_rows;
+  const usize query_rows = std::min(stripes.block_rows, query.size() - query_begin);
+  const usize segments = (query_rows + lanes - 1) / lanes;
+  const usize bottom_segment = (query_rows - 1) % segments;
+  const usize bottom_lane = (query_rows - 1) / segments;
+  return StripeBlock{
+      .index = index,
+      .query_begin = query_begin,
+      .query_rows = query_rows,
+      .segments = segments,
+      .bottom_segment = bottom_segment,
+      .bottom_lane = bottom_lane,
+      .bottom = bottom_segment * lanes + bottom_lane,
+  };
+}
+
+// The profile stripe of one target base in one block.
+template <typename Score>
+HWY_INLINE const Score *stripe_profile(const Stripes<Score> &stripes, usize block, u8 base) {
+  return stripes.profile + (base * stripes.blocks + block) * stripes.pitch;
+}
+
+// Right-edge candidates: every row of the block against the whole target.
+template <typename Score>
+void stripe_offer_right(const StripeBlock &block, const Score *h, u32 columns, Best<Score> *best) {
+  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
+  for (usize offset = 0; offset < block.segments * lanes; ++offset) {
+    const usize local = offset % lanes * block.segments + offset / lanes + 1;
+    if (local <= block.query_rows)
+      best_offer(best, h[offset], static_cast<u32>(block.query_begin + local), columns);
+  }
+}
+
 // Local candidates in the striped layout (striped, scan): when the column maximum can improve
 // the best or tie it with a smaller end, find its first query position in the stripe.
 template <typename Score>
@@ -318,36 +446,17 @@ HWY_INLINE typename Dp<Score>::V stripe_prefix(typename Dp<Score>::V leaving,
   return leaving;
 }
 
-usize longest(Seqs targets) {
-  usize result = 0;
-  for (const Seq target : targets)
-    result = std::max(result, target.size());
-  return result;
-}
-
 // ---------------------------------------------------------------------------
 // Striped kernel (Farrar)
 //
-// Lanes hold query positions `lane * segments + segment`; one step is one target position (a
-// column) over every segment, so the stripe is the work-group and a segment the work-item. F
-// is carried in a register down the segments and settled afterwards by lazy-F passes. Two
-// targets run as chains so their recurrences overlap. Query rows are processed in blocks of
-// STRIPED_BLOCK_ROWS so the stripes stay in L1 for long queries; a block's bottom row reaches
-// the next block through `boundary` (H) and `boundary_gap` (F), one entry per column, exactly
-// as in the scan kernel.
+// F is carried in a register down the segments and settled afterwards by lazy-F passes. Two
+// targets run as chains so their recurrences overlap.
 
 template <typename Score, bool Linear>
 struct Striped {
   Dp<Score> dp;
   Seq query;
-  usize values;
-  usize pitch;
-  usize blocks;
-  i64 step;
-  const Score *profile;
-  const Score *initial;
-  const Score *target_boundary;
-  const Score *target_boundary_gap;
+  Stripes<Score> stripes;
   Score *h_prev[2];
   Score *h_next[2];
   Score *e_state[2];
@@ -357,68 +466,22 @@ struct Striped {
   Best<Score> best[2];
   bool saturated[2];
   Score top_left[2];
-  usize block;
-  usize query_begin;
-  usize query_rows;
-  usize segments;
-  usize bottom;
+  StripeBlock block;
 };
 
 template <typename Score, bool Linear>
 Striped<Score, Linear> striped_setup(
     Seq query, Seqs targets, Scoring scoring, Mode mode, Arena *arena) {
-  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
-  const usize values = ((std::min(query.size(), STRIPED_BLOCK_ROWS) + lanes - 1) / lanes) * lanes;
-  const usize blocks = (query.size() + STRIPED_BLOCK_ROWS - 1) / STRIPED_BLOCK_ROWS;
   const usize extent = longest(targets);
   const Dp<Score> dp = dp_make<Score>(scoring, mode, query.size(), extent);
-  // Stripes are allocated one cache line apart from a multiple of the stripe size, so the
-  // stripes and profile rows a column touches do not share L1 sets.
-  const usize pitch = values + 64 / sizeof(Score);
-  // The query profile: one stripe of substitution scores per target base and block, so a
-  // column's substitution is a load folded into its add. Column 0 of every block is the same
-  // for every target, so it is built once alongside.
-  Score *profile = arena_push<Score>(arena, 16 * blocks * pitch);
-  Score *initial = arena_push<Score>(arena, blocks * pitch);
-  std::fill_n(profile, 16 * blocks * pitch, Score{0});
-  std::fill_n(initial, blocks * pitch, Score{0});
-  for (usize block = 0; block < blocks; ++block) {
-    const usize begin = block * STRIPED_BLOCK_ROWS;
-    const usize block_rows = std::min(STRIPED_BLOCK_ROWS, query.size() - begin);
-    const usize segments = (block_rows + lanes - 1) / lanes;
-    for (usize segment = 0; segment < segments; ++segment)
-      for (usize lane = 0; lane < lanes; ++lane) {
-        const usize local = lane * segments + segment;
-        if (local >= block_rows)
-          continue;
-        const usize offset = segment * lanes + lane;
-        initial[block * pitch + offset] = dp_query_boundary(dp, begin + local + 1);
-        for (usize base = 0; base < 16; ++base)
-          profile[(base * blocks + block) * pitch + offset] =
-              static_cast<Score>(dp_substitution(scoring, query[begin + local].value, base));
-      }
-  }
-  // Row 0 of the first block is the same for every target as well.
-  Score *top = arena_push<Score>(arena, extent + 1);
-  Score *top_gap = arena_push<Score>(arena, extent + 1);
-  for (usize position = 0; position <= extent; ++position) {
-    top[position] = dp_target_boundary(dp, position);
-    top_gap[position] = gap_open(scoring, top[position]);
-  }
+  const Stripes<Score> stripes = stripes_make(dp, query, extent, arena);
+  const usize pitch = stripes.pitch;
   Score *buffers = arena_push<Score>(arena, 6 * pitch);
   Score *edges = arena_push<Score>(arena, 4 * (extent + 1));
   return Striped<Score, Linear>{
       .dp = dp,
       .query = query,
-      .values = values,
-      .pitch = pitch,
-      .blocks = blocks,
-      // The penalty per row a gap pays while it crosses a whole lane.
-      .step = -std::max(scoring.gap_open, scoring.gap_extend),
-      .profile = profile,
-      .initial = initial,
-      .target_boundary = top,
-      .target_boundary_gap = top_gap,
+      .stripes = stripes,
       .h_prev = {buffers, buffers + pitch},
       .h_next = {buffers + 2 * pitch, buffers + 3 * pitch},
       .e_state = {buffers + 4 * pitch, buffers + 5 * pitch},
@@ -435,19 +498,14 @@ void striped_begin(Striped<Score, Linear> &s, usize chain, Seq target) {
 }
 
 template <typename Score, bool Linear>
-void striped_block_begin(Striped<Score, Linear> &s, usize block, usize chains) {
-  s.block = block;
-  s.query_begin = block * STRIPED_BLOCK_ROWS;
-  s.query_rows = std::min(STRIPED_BLOCK_ROWS, s.query.size() - s.query_begin);
-  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
-  s.segments = (s.query_rows + lanes - 1) / lanes;
-  s.bottom = (s.query_rows - 1) % s.segments * lanes + (s.query_rows - 1) / s.segments;
+void striped_block_begin(Striped<Score, Linear> &s, usize index, usize chains) {
+  s.block = stripe_block(s.stripes, s.query, index);
   for (usize chain = 0; chain < chains; ++chain) {
-    std::copy_n(s.initial + block * s.pitch, s.values, s.h_next[chain]);
+    std::copy_n(s.stripes.initial + index * s.stripes.pitch, s.stripes.values, s.h_next[chain]);
     if constexpr (!Linear)
-      std::fill_n(s.e_state[chain], s.values, Score{0});
+      std::fill_n(s.e_state[chain], s.stripes.values, Score{0});
     // The first block starts from the target boundary; later blocks from the carried row.
-    s.top_left[chain] = block == 0 ? s.target_boundary[0] : s.boundary[chain][0];
+    s.top_left[chain] = index == 0 ? s.stripes.target_boundary[0] : s.boundary[chain][0];
   }
 }
 
@@ -496,9 +554,9 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize first, usize col
   // Uniforms (see Gaps); lanes is a constant of the target.
   const Gaps<Score> gaps = s.dp.gaps;
   const usize lanes = hn::Lanes(d);
-  const usize segments = s.segments;
-  const bool first_block = s.block == 0;
-  const bool last_block = s.block + 1 == s.blocks;
+  const usize segments = s.block.segments;
+  const bool first_block = s.block.index == 0;
+  const bool last_block = s.block.index + 1 == s.stripes.blocks;
   const Score *row[Chains];
   Score *h_prev[Chains];
   Score *h_next[Chains];
@@ -514,9 +572,10 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize first, usize col
     h_prev[chain] = s.h_prev[which];
     h_next[chain] = s.h_next[which];
     e_state[chain] = s.e_state[which];
-    row[chain] = s.profile + (s.target[which][column - 1].value * s.blocks + s.block) * s.pitch;
-    top_gap[chain] = first_block ? s.target_boundary_gap[column] : s.boundary_gap[which][column];
-    top[chain] = first_block ? s.target_boundary[column] : s.boundary[which][column];
+    row[chain] = stripe_profile(s.stripes, s.block.index, s.target[which][column - 1].value);
+    top_gap[chain] =
+        first_block ? s.stripes.target_boundary_gap[column] : s.boundary_gap[which][column];
+    top[chain] = first_block ? s.stripes.target_boundary[column] : s.boundary[which][column];
     const V last = hn::LoadU(d, h_prev[chain] + (segments - 1) * lanes);
     h_diag[chain] = hn::InsertLane(hn::Slide1Up(d, last), 0, s.top_left[which]);
     f[chain] = hn::InsertLane(hn::Zero(d), 0, top_gap[chain]);
@@ -552,22 +611,22 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize first, usize col
     if (!last_block) {
       // The F leaving the block's bottom row, with every lane above accounted for: the last
       // lane of the prefix over the F each lane computed from its own rows.
-      const V leaving = stripe_prefix<Score>(f[chain], segments, s.step);
+      const V leaving = stripe_prefix<Score>(f[chain], segments, s.stripes.step);
       s.boundary_gap[which][column] = hn::ExtractLane(leaving, lanes - 1);
-      s.boundary[which][column] = h_next[chain][s.bottom];
+      s.boundary[which][column] = h_next[chain][s.block.bottom];
     }
     if constexpr (TRACKED<Score>)
       stripe_offer(s.dp,
                    column_best[chain],
                    h_next[chain],
                    segments,
-                   s.query_begin,
+                   s.block.query_begin,
                    static_cast<u32>(column),
                    &s.best[which],
                    &s.saturated[which]);
     if (last_block && mode_offers_bottom(s.dp.mode))
       best_offer(&s.best[which],
-                 h_next[chain][s.bottom],
+                 h_next[chain][s.block.bottom],
                  static_cast<u32>(s.query.size()),
                  static_cast<u32>(column));
   }
@@ -576,15 +635,10 @@ HWY_INLINE void striped_column(Striped<Score, Linear> &s, usize first, usize col
 template <typename Score, bool Linear>
 void striped_block_end(Striped<Score, Linear> &s, usize chain) {
   // Column 0 of the next block starts from this block's bottom row against nothing.
-  s.boundary[chain][0] = dp_query_boundary(s.dp, s.query_begin + s.query_rows);
-  const auto columns = static_cast<u32>(s.target[chain].size());
-  const Score *h = s.h_next[chain];
-  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
-  for (usize offset = 0; mode_offers_right(s.dp.mode) && offset < s.segments * lanes; ++offset) {
-    const usize local = offset % lanes * s.segments + offset / lanes + 1;
-    if (local <= s.query_rows)
-      best_offer(&s.best[chain], h[offset], static_cast<u32>(s.query_begin + local), columns);
-  }
+  s.boundary[chain][0] = dp_query_boundary(s.dp, s.block.query_begin + s.block.query_rows);
+  if (mode_offers_right(s.dp.mode))
+    stripe_offer_right(
+        s.block, s.h_next[chain], static_cast<u32>(s.target[chain].size()), &s.best[chain]);
 }
 
 template <typename Score, bool Linear>
@@ -592,7 +646,7 @@ AlignScore striped_finish(const Striped<Score, Linear> &s, usize chain) {
   Best<Score> best = s.best[chain];
   if (s.dp.mode == Mode::Global)
     best_offer(&best,
-               s.h_next[chain][s.bottom],
+               s.h_next[chain][s.block.bottom],
                static_cast<u32>(s.query.size()),
                static_cast<u32>(s.target[chain].size()));
   return best_result(s.dp, best, s.saturated[chain]);
@@ -616,7 +670,7 @@ HWY_NOINLINE void kernel_striped(Seq query,
     const usize shorter =
         count == 2 ? std::min(s.target[0].size(), s.target[1].size()) : s.target[0].size();
     const usize longer = count == 2 && s.target[1].size() > s.target[0].size() ? 1 : 0;
-    for (usize block = 0; block < s.blocks; ++block) {
+    for (usize block = 0; block < s.stripes.blocks; ++block) {
       striped_block_begin(s, block, count);
       for (usize column = 1; column <= shorter; ++column) {
         if (count == 2)
@@ -638,17 +692,13 @@ HWY_NOINLINE void kernel_striped(Seq query,
 // Scan kernel (Daily)
 //
 // The striped layout, but F is settled by a prefix maximum over the lanes instead of lazy-F
-// passes. Query rows are processed in blocks of SCAN_BLOCK_ROWS; a block's bottom row reaches
-// the next block through `boundary` (H) and `boundary_gap` (F), one entry per column.
+// passes.
 
 template <typename Score, bool Linear>
 struct Scan {
   Dp<Score> dp;
   Seq query;
-  usize values;
-  usize blocks;
-  i64 step;
-  const Score *profile;
+  Stripes<Score> stripes;
   Score *h_prev;
   Score *h_next;
   Score *h_pass;
@@ -658,86 +708,45 @@ struct Scan {
   Seq target;
   Best<Score> best;
   bool saturated;
-  usize block;
-  usize query_begin;
-  usize query_rows;
-  usize segments;
-  usize bottom_segment;
-  usize bottom_lane;
-  usize bottom;
+  StripeBlock block;
   Score top_left;
 };
 
 template <typename Score, bool Linear>
 Scan<Score, Linear> scan_setup(Seq query, Seqs targets, Scoring scoring, Mode mode, Arena *arena) {
-  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
-  const usize values = ((std::min(query.size(), SCAN_BLOCK_ROWS) + lanes - 1) / lanes) * lanes;
-  const usize blocks = (query.size() + SCAN_BLOCK_ROWS - 1) / SCAN_BLOCK_ROWS;
   const usize extent = longest(targets);
-  // The query profile, one stripe per target base and block (see kernel_striped).
-  Score *profile = arena_push<Score>(arena, 16 * blocks * values);
-  std::fill_n(profile, 16 * blocks * values, Score{0});
-  for (usize block = 0; block < blocks; ++block) {
-    const usize begin = block * SCAN_BLOCK_ROWS;
-    const usize block_rows = std::min(SCAN_BLOCK_ROWS, query.size() - begin);
-    const usize segments = (block_rows + lanes - 1) / lanes;
-    for (usize segment = 0; segment < segments; ++segment)
-      for (usize lane = 0; lane < lanes; ++lane) {
-        const usize local = lane * segments + segment;
-        if (local < block_rows)
-          for (usize base = 0; base < 16; ++base)
-            profile[(base * blocks + block) * values + segment * lanes + lane] =
-                static_cast<Score>(dp_substitution(scoring, query[begin + local].value, base));
-      }
-  }
+  const Dp<Score> dp = dp_make<Score>(scoring, mode, query.size(), extent);
+  const Stripes<Score> stripes = stripes_make(dp, query, extent, arena);
+  const usize pitch = stripes.pitch;
+  Score *buffers = arena_push<Score>(arena, 4 * pitch);
+  Score *edges = arena_push<Score>(arena, 2 * (extent + 1));
   return Scan<Score, Linear>{
-      .dp = dp_make<Score>(scoring, mode, query.size(), extent),
+      .dp = dp,
       .query = query,
-      .values = values,
-      .blocks = blocks,
-      // The penalty per cell a gap pays while it crosses a whole lane.
-      .step = -std::max(scoring.gap_open, scoring.gap_extend),
-      .profile = profile,
-      .h_prev = arena_push<Score>(arena, values),
-      .h_next = arena_push<Score>(arena, values),
-      .h_pass = arena_push<Score>(arena, values),
-      .e_state = Linear ? nullptr : arena_push<Score>(arena, values),
-      .boundary = arena_push<Score>(arena, extent + 1),
-      .boundary_gap = arena_push<Score>(arena, extent + 1),
+      .stripes = stripes,
+      .h_prev = buffers,
+      .h_next = buffers + pitch,
+      .h_pass = buffers + 2 * pitch,
+      .e_state = buffers + 3 * pitch,
+      .boundary = edges,
+      .boundary_gap = edges + (extent + 1),
   };
 }
 
 template <typename Score, bool Linear>
 void scan_target_begin(Scan<Score, Linear> &s, Seq target) {
   s.target = target;
-  for (usize position = 0; position <= target.size(); ++position) {
-    s.boundary[position] = dp_target_boundary(s.dp, position);
-    s.boundary_gap[position] = gap_open(s.dp.scoring, s.boundary[position]);
-  }
   s.best = best_init(s.dp, s.query.size(), target.size());
   s.saturated = false;
 }
 
 template <typename Score, bool Linear>
-void scan_block_begin(Scan<Score, Linear> &s, usize block) {
-  s.block = block;
-  s.query_begin = block * SCAN_BLOCK_ROWS;
-  s.query_rows = std::min(SCAN_BLOCK_ROWS, s.query.size() - s.query_begin);
-  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
-  s.segments = (s.query_rows + lanes - 1) / lanes;
-  s.bottom_segment = (s.query_rows - 1) % s.segments;
-  s.bottom_lane = (s.query_rows - 1) / s.segments;
-  s.bottom = s.bottom_segment * lanes + s.bottom_lane;
-  s.top_left = s.boundary[0];
-  std::fill_n(s.h_prev, s.values, Score{0});
+void scan_block_begin(Scan<Score, Linear> &s, usize index) {
+  s.block = stripe_block(s.stripes, s.query, index);
+  std::copy_n(s.stripes.initial + index * s.stripes.pitch, s.stripes.values, s.h_prev);
   if constexpr (!Linear)
-    std::fill_n(s.e_state, s.values, Score{0});
-  for (usize segment = 0; segment < s.segments; ++segment)
-    for (usize lane = 0; lane < lanes; ++lane) {
-      const usize local = lane * s.segments + segment;
-      if (local < s.query_rows)
-        s.h_prev[segment * lanes + lane] = dp_query_boundary(s.dp, s.query_begin + local + 1);
-    }
+    std::fill_n(s.e_state, s.stripes.values, Score{0});
+  s.top_left = index == 0 ? s.stripes.target_boundary[0] : s.boundary[0];
 }
 
 // The F and the column maximum a settling pass carries from segment to segment.
@@ -777,16 +786,19 @@ HWY_INLINE void scan_column(Scan<Score, Linear> &s, usize column) {
   // Uniforms (see Gaps); lanes is a constant of the target.
   const Gaps<Score> gaps = s.dp.gaps;
   const usize lanes = hn::Lanes(d);
-  const usize segments = s.segments;
+  const usize segments = s.block.segments;
+  const bool first_block = s.block.index == 0;
   const Score *const h_prev = s.h_prev;
   Score *const h_next = s.h_next;
   Score *const h_pass = s.h_pass;
   Score *const e_state = s.e_state;
-  const Score top = s.boundary[column];
-  const Score *row = s.profile + (s.target[column - 1].value * s.blocks + s.block) * s.values;
+  const Score top = first_block ? s.stripes.target_boundary[column] : s.boundary[column];
+  const Score top_gap =
+      first_block ? s.stripes.target_boundary_gap[column] : s.boundary_gap[column];
+  const Score *row = stripe_profile(s.stripes, s.block.index, s.target[column - 1].value);
   const V last = hn::LoadU(d, h_prev + (segments - 1) * lanes);
   V h_diag = hn::InsertLane(hn::Slide1Up(d, last), 0, s.top_left);
-  V f = hn::InsertLane(hn::Zero(d), 0, s.boundary_gap[column]);
+  V f = hn::InsertLane(hn::Zero(d), 0, top_gap);
 
   for (usize segment = 0; segment < segments; ++segment) {
     const usize offset = segment * lanes;
@@ -807,40 +819,38 @@ HWY_INLINE void scan_column(Scan<Score, Linear> &s, usize column) {
 
   // The F entering each lane is the F leaving the lane above it.
   ScanCarry<Score> carry{
-      hn::InsertLane(hn::Slide1Up(d, stripe_prefix<Score>(f, segments, s.step)), 0, Score{0}),
+      hn::InsertLane(
+          hn::Slide1Up(d, stripe_prefix<Score>(f, segments, s.stripes.step)), 0, Score{0}),
       hn::Zero(d)};
-  carry = scan_apply<Linear>(gaps, h_pass, h_next, 0, s.bottom_segment + 1, carry);
-  s.boundary_gap[column] = hn::ExtractLane(carry.f, s.bottom_lane);
-  carry = scan_apply<Linear>(gaps, h_pass, h_next, s.bottom_segment + 1, segments, carry);
+  carry = scan_apply<Linear>(gaps, h_pass, h_next, 0, s.block.bottom_segment + 1, carry);
+  s.boundary_gap[column] = hn::ExtractLane(carry.f, s.block.bottom_lane);
+  carry = scan_apply<Linear>(gaps, h_pass, h_next, s.block.bottom_segment + 1, segments, carry);
   const V column_best = carry.column_best;
   std::swap(s.h_prev, s.h_next);
-  s.boundary[column] = s.h_prev[s.bottom];
+  s.boundary[column] = s.h_prev[s.block.bottom];
   s.top_left = top;
 
   if constexpr (TRACKED<Score>)
     stripe_offer(s.dp,
                  column_best,
                  s.h_prev,
-                 s.segments,
-                 s.query_begin,
+                 segments,
+                 s.block.query_begin,
                  static_cast<u32>(column),
                  &s.best,
                  &s.saturated);
-  if (s.block + 1 == s.blocks && mode_offers_bottom(s.dp.mode))
-    best_offer(
-        &s.best, s.h_prev[s.bottom], static_cast<u32>(s.query.size()), static_cast<u32>(column));
+  if (s.block.index + 1 == s.stripes.blocks && mode_offers_bottom(s.dp.mode))
+    best_offer(&s.best,
+               s.h_prev[s.block.bottom],
+               static_cast<u32>(s.query.size()),
+               static_cast<u32>(column));
 }
 
 template <typename Score, bool Linear>
 void scan_block_end(Scan<Score, Linear> &s) {
-  s.boundary[0] = dp_query_boundary(s.dp, s.query_begin + s.query_rows);
-  const auto columns = static_cast<u32>(s.target.size());
-  const usize lanes = hn::Lanes(typename Dp<Score>::D{});
-  for (usize offset = 0; mode_offers_right(s.dp.mode) && offset < s.segments * lanes; ++offset) {
-    const usize local = offset % lanes * s.segments + offset / lanes + 1;
-    if (local <= s.query_rows)
-      best_offer(&s.best, s.h_prev[offset], static_cast<u32>(s.query_begin + local), columns);
-  }
+  s.boundary[0] = dp_query_boundary(s.dp, s.block.query_begin + s.block.query_rows);
+  if (mode_offers_right(s.dp.mode))
+    stripe_offer_right(s.block, s.h_prev, static_cast<u32>(s.target.size()), &s.best);
 }
 
 template <typename Score, bool Linear>
@@ -864,7 +874,7 @@ HWY_NOINLINE void kernel_scan(Seq query,
   Scan<Score, Linear> s = scan_setup<Score, Linear>(query, targets, scoring, mode, arena);
   for (usize index = 0; index < targets.size(); ++index) {
     scan_target_begin(s, targets[index]);
-    for (usize block = 0; block < s.blocks; ++block) {
+    for (usize block = 0; block < s.stripes.blocks; ++block) {
       scan_block_begin(s, block);
       for (usize column = 1; column <= s.target.size(); ++column)
         scan_column(s, column);
