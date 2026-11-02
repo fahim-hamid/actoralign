@@ -23,7 +23,7 @@ A layer includes only layers above it in this table. Tests include `align.h`.
 - Functions `layer_verb_noun` in `snake_case`: `arena_push`, `seq_get`, `fasta_load`,
   `batch_plan_make`, `kernel_select`, `out_encode`, `run_align`. Static helpers may drop the
   layer prefix when the file makes it obvious.
-- Constants `SCREAMING_SNAKE`: `MAX_SEQ_LEN`, `PAD_KEY`, `STRIP_COLUMNS`.
+- Constants `SCREAMING_SNAKE`: `MAX_SEQ_LEN`, `BEST_BLOCK`, `STRIP_BYTES`.
 - Enums are `enum class` with `PascalCase` members: `Mode::Local`, `Kernel::Striped`.
 
 ## Shape
@@ -31,7 +31,10 @@ A layer includes only layers above it in this table. Tests include `align.h`.
 - Structs are data: public fields, designated initializers, no methods, no inheritance. The
   exceptions are `Arena` and `ArenaTemp`, which own a resource, and the CAF actor state types.
 - Behaviour is free functions taking the struct first: `seq_get(store, id)`, `out_write(out, text)`.
-- Mutable arguments are pointers, read-only arguments are values or `const &`.
+- Mutable arguments are pointers, read-only arguments are values or `const &`. The exception
+  is a kernel's state struct in `simd.cpp` (`Striped &s`): every body of the kernel mutates it
+  and reads as a shader over `s`. The trace path's `Cigar &` and `TraceTable &` are the same
+  exception.
 - Templates only where the hardware needs them: `Score` width and the `Local`/`Linear` kernel
   flags. Dispatch through one `switch`, not through lambdas or macros.
 - Kernel and traceback scratch comes from the worker's `Arena`. Cold paths (parsing, planning,
