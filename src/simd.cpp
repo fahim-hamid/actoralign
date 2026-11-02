@@ -1678,35 +1678,23 @@ void simd_score_bytes(Seq query,
 // ---------------------------------------------------------------------------
 // Trace fill: a banded antidiagonal fill backwards from the endpoint that records directions.
 // The band edge needs a value no path can come from, so this fill keeps plain signed scores
-// with an explicit minus infinity instead of the biased model above.
+// with an explicit minus infinity instead of the biased model above. In Gotoh's letters as in
+// the kernels: F is the gap consuming query bases (an insertion in the CIGAR), E the gap
+// consuming target bases (a deletion).
 
+// The constants of one fill.
 template <typename Score>
 struct Trace {
   using D = hn::ScalableTag<Score>;
   using V = hn::Vec<D>;
   using D8 = hn::Rebind<u8, D>;
   using V8 = hn::Vec<D8>;
-  using DI8 = hn::Rebind<i8, D>;
 
-  D d;
-  D8 d8;
   Scoring scoring;
   Score neg_inf;
   V open;
   V extend;
   hn::Vec<hn::ScalableTag<i8>> table;
-
-  Score boundary(usize position) const {
-    if (position == 0)
-      return Score{0};
-    return static_cast<Score>(scoring.gap_open +
-                              static_cast<i64>(position - 1) * scoring.gap_extend);
-  }
-
-  HWY_INLINE V substitution(V8 query, V8 target) const {
-    const auto scores = hn::BitCast(DI8{}, hn::TableLookupBytes(table, hn::And(query, target)));
-    return hn::PromoteTo(d, scores);
-  }
 };
 
 template <typename Score>
@@ -1719,13 +1707,29 @@ Trace<Score> trace_make(Scoring scoring) {
   alignas(16) i8 substitutions[16];
   std::fill_n(substitutions, 16, scoring.match);
   substitutions[0] = scoring.mismatch;
-  return Trace<Score>{.d = {},
-                      .d8 = {},
-                      .scoring = scoring,
+  return Trace<Score>{.scoring = scoring,
                       .neg_inf = neg_inf,
                       .open = hn::Set(typename Trace<Score>::D{}, scoring.gap_open),
                       .extend = hn::Set(typename Trace<Score>::D{}, scoring.gap_extend),
                       .table = hn::LoadDup128(hn::ScalableTag<i8>{}, substitutions)};
+}
+
+template <typename Score>
+Score trace_boundary(const Trace<Score> &trace, usize position) {
+  if (position == 0)
+    return Score{0};
+  return static_cast<Score>(trace.scoring.gap_open +
+                            static_cast<i64>(position - 1) * trace.scoring.gap_extend);
+}
+
+template <typename Score>
+HWY_INLINE typename Trace<Score>::V trace_substitution(const Trace<Score> &trace,
+                                                       typename Trace<Score>::V8 query,
+                                                       typename Trace<Score>::V8 target) {
+  const typename Trace<Score>::D d;
+  const hn::Rebind<i8, decltype(d)> d8;
+  return hn::PromoteTo(d,
+                       hn::BitCast(d8, hn::TableLookupBytes(trace.table, hn::And(query, target))));
 }
 
 struct Range {
@@ -1733,15 +1737,16 @@ struct Range {
   usize end;
 };
 
+// The three antidiagonals of H and the two of E and F the fill carries, plus where it writes.
 template <typename Score>
 struct FillState {
-  Score *diagonal_minus_two;
-  Score *diagonal_minus_one;
-  Score *diagonal_current;
-  Score *insertion_previous;
-  Score *insertion_current;
-  Score *deletion_previous;
-  Score *deletion_current;
+  Score *h_prev2;
+  Score *h_prev1;
+  Score *h_next;
+  Score *f_prev;
+  Score *f_next;
+  Score *e_prev;
+  Score *e_next;
   const u8 *query_keys;
   const u8 *target_keys;
   usize pitch;
@@ -1759,51 +1764,46 @@ HWY_INLINE void fill_block(usize position,
                            usize target_key_begin,
                            usize direction_begin,
                            FillState<Score> &state,
-                           const Trace<Score> &ops) {
+                           const Trace<Score> &trace) {
   using V = typename Trace<Score>::V;
-  const auto query = hn::LoadU(ops.d8, state.query_keys + position - 1);
-  const auto target = hn::LoadU(ops.d8, state.target_keys + target_key_begin);
-  const V diagonal = hn::Add(hn::LoadU(ops.d, state.diagonal_minus_two + position - 1),
-                             ops.substitution(query, target));
-  const V insertion_open =
-      hn::Add(hn::LoadU(ops.d, state.diagonal_minus_one + position - 1), ops.open);
-  const V deletion_open = hn::Add(hn::LoadU(ops.d, state.diagonal_minus_one + position), ops.open);
-  V insertion = insertion_open;
-  V deletion = deletion_open;
-  auto insertion_extends = hn::MaskFalse(ops.d);
-  auto deletion_extends = hn::MaskFalse(ops.d);
+  const typename Trace<Score>::D d;
+  const typename Trace<Score>::D8 d8;
+  const auto query = hn::LoadU(d8, state.query_keys + position - 1);
+  const auto target = hn::LoadU(d8, state.target_keys + target_key_begin);
+  const V diagonal =
+      hn::Add(hn::LoadU(d, state.h_prev2 + position - 1), trace_substitution(trace, query, target));
+  const V f_open = hn::Add(hn::LoadU(d, state.h_prev1 + position - 1), trace.open);
+  const V e_open = hn::Add(hn::LoadU(d, state.h_prev1 + position), trace.open);
+  V f = f_open;
+  V e = e_open;
+  auto f_extends = hn::MaskFalse(d);
+  auto e_extends = hn::MaskFalse(d);
   if constexpr (!Linear) {
-    const V insertion_extend =
-        hn::Add(hn::LoadU(ops.d, state.insertion_previous + position - 1), ops.extend);
-    const V deletion_extend =
-        hn::Add(hn::LoadU(ops.d, state.deletion_previous + position), ops.extend);
-    insertion_extends = hn::Gt(insertion_extend, insertion_open);
-    deletion_extends = hn::Gt(deletion_extend, deletion_open);
-    insertion = hn::IfThenElse(insertion_extends, insertion_extend, insertion_open);
-    deletion = hn::IfThenElse(deletion_extends, deletion_extend, deletion_open);
-    hn::StoreU(insertion, ops.d, state.insertion_current + position);
-    hn::StoreU(deletion, ops.d, state.deletion_current + position);
+    const V f_extend = hn::Add(hn::LoadU(d, state.f_prev + position - 1), trace.extend);
+    const V e_extend = hn::Add(hn::LoadU(d, state.e_prev + position), trace.extend);
+    f_extends = hn::Gt(f_extend, f_open);
+    e_extends = hn::Gt(e_extend, e_open);
+    f = hn::IfThenElse(f_extends, f_extend, f_open);
+    e = hn::IfThenElse(e_extends, e_extend, e_open);
+    hn::StoreU(f, d, state.f_next + position);
+    hn::StoreU(e, d, state.e_next + position);
   }
 
-  const auto insertion_wins = hn::Gt(insertion, diagonal);
-  V score = hn::IfThenElse(insertion_wins, insertion, diagonal);
-  const auto deletion_wins = hn::Gt(deletion, score);
-  score = hn::IfThenElse(deletion_wins, deletion, score);
-  V direction = hn::Set(ops.d, static_cast<Score>(TRACE_DIAGONAL));
-  direction = hn::IfThenElse(
-      insertion_wins, hn::Set(ops.d, static_cast<Score>(TRACE_INSERTION)), direction);
-  direction =
-      hn::IfThenElse(deletion_wins, hn::Set(ops.d, static_cast<Score>(TRACE_DELETION)), direction);
-  direction =
-      hn::Or(direction,
-             hn::IfThenElseZero(insertion_extends,
-                                hn::Set(ops.d, static_cast<Score>(TRACE_INSERTION_EXTENDS))));
+  const auto f_wins = hn::Gt(f, diagonal);
+  V h = hn::IfThenElse(f_wins, f, diagonal);
+  const auto e_wins = hn::Gt(e, h);
+  h = hn::IfThenElse(e_wins, e, h);
+  V direction = hn::Set(d, static_cast<Score>(TRACE_DIAGONAL));
+  direction = hn::IfThenElse(f_wins, hn::Set(d, static_cast<Score>(TRACE_INSERTION)), direction);
+  direction = hn::IfThenElse(e_wins, hn::Set(d, static_cast<Score>(TRACE_DELETION)), direction);
+  direction = hn::Or(
+      direction,
+      hn::IfThenElseZero(f_extends, hn::Set(d, static_cast<Score>(TRACE_INSERTION_EXTENDS))));
   direction =
       hn::Or(direction,
-             hn::IfThenElseZero(deletion_extends,
-                                hn::Set(ops.d, static_cast<Score>(TRACE_DELETION_EXTENDS))));
-  hn::StoreU(score, ops.d, state.diagonal_current + position);
-  hn::StoreU(hn::DemoteTo(ops.d8, direction), ops.d8, state.directions + direction_begin);
+             hn::IfThenElseZero(e_extends, hn::Set(d, static_cast<Score>(TRACE_DELETION_EXTENDS))));
+  hn::StoreU(h, d, state.h_next + position);
+  hn::StoreU(hn::DemoteTo(d8, direction), d8, state.directions + direction_begin);
 }
 
 template <typename Score, bool Linear>
@@ -1811,15 +1811,15 @@ HWY_INLINE void fill_diagonal(Range interior,
                               usize diagonal,
                               usize target_extent,
                               FillState<Score> &state,
-                              const Trace<Score> &ops) {
-  const usize lanes = hn::Lanes(ops.d);
+                              const Trace<Score> &trace) {
+  const usize lanes = hn::Lanes(typename Trace<Score>::D{});
   const isize origin = band_origin(diagonal, state.pitch - 1);
   usize direction =
       diagonal * state.pitch + static_cast<usize>(static_cast<isize>(interior.begin) - origin);
   for (usize position = interior.begin; position <= interior.end;
        position += lanes, direction += lanes)
     fill_block<Score, Linear>(
-        position, target_extent - (diagonal - position), direction, state, ops);
+        position, target_extent - (diagonal - position), direction, state, trace);
 }
 
 bool eligible_start(Mode mode, usize query, usize target, usize query_extent, usize target_extent) {
@@ -1845,14 +1845,13 @@ HWY_INLINE std::optional<usize> find_start(Mode mode,
                                            usize diagonal,
                                            Range active,
                                            const Score *scores,
-                                           Score wanted,
-                                           const Trace<Score> &ops) {
+                                           Score wanted) {
   constexpr usize NONE = std::numeric_limits<usize>::max();
   if (mode == Mode::Local) {
-    const auto target = hn::Set(ops.d, wanted);
-    for (usize position = active.begin; position <= active.end; position += hn::Lanes(ops.d)) {
-      const intptr_t lane =
-          hn::FindFirstTrue(ops.d, hn::Eq(hn::LoadU(ops.d, scores + position), target));
+    const typename Trace<Score>::D d;
+    const auto target = hn::Set(d, wanted);
+    for (usize position = active.begin; position <= active.end; position += hn::Lanes(d)) {
+      const intptr_t lane = hn::FindFirstTrue(d, hn::Eq(hn::LoadU(d, scores + position), target));
       if (lane >= 0 && position + static_cast<usize>(lane) <= active.end)
         return position + static_cast<usize>(lane);
     }
@@ -1882,14 +1881,14 @@ HWY_NOINLINE bool fill_trace_table(AlignScore endpoint,
   const usize target_extent = endpoint.target_end;
   const usize diagonal_count = query_extent + target_extent + 1;
   const usize band = pitch - 1;
-  const Trace<Score> ops = trace_make<Score>(scoring);
-  const usize lanes = hn::Lanes(ops.d);
+  const Trace<Score> trace = trace_make<Score>(scoring);
+  const usize lanes = hn::Lanes(typename Trace<Score>::D{});
   const bool linear = scoring.gap_open == scoring.gap_extend;
   const usize score_values = query_extent + lanes + 1;
   const auto wanted = static_cast<Score>(endpoint.score);
 
   auto scores = arena_push_span<Score>(arena, (linear ? 3 : 7) * score_values);
-  std::ranges::fill(scores, ops.neg_inf);
+  std::ranges::fill(scores, trace.neg_inf);
   Score *next_buffer = scores.data();
   const auto take_buffer = [&] {
     Score *buffer = next_buffer;
@@ -1898,23 +1897,23 @@ HWY_NOINLINE bool fill_trace_table(AlignScore endpoint,
   };
   auto directions = arena_push_span<u8>(arena, diagonal_count * pitch + lanes);
   FillState<Score> state{
-      .diagonal_minus_two = take_buffer(),
-      .diagonal_minus_one = take_buffer(),
-      .diagonal_current = take_buffer(),
-      .insertion_previous = linear ? nullptr : take_buffer(),
-      .insertion_current = linear ? nullptr : take_buffer(),
-      .deletion_previous = linear ? nullptr : take_buffer(),
-      .deletion_current = linear ? nullptr : take_buffer(),
+      .h_prev2 = take_buffer(),
+      .h_prev1 = take_buffer(),
+      .h_next = take_buffer(),
+      .f_prev = linear ? nullptr : take_buffer(),
+      .f_next = linear ? nullptr : take_buffer(),
+      .e_prev = linear ? nullptr : take_buffer(),
+      .e_next = linear ? nullptr : take_buffer(),
       .query_keys = query_keys,
       .target_keys = target_keys,
       .pitch = pitch,
       .directions = directions.data(),
   };
   const auto set_cell = [&](usize position, Score score) {
-    state.diagonal_current[position] = score;
+    state.h_next[position] = score;
     if (!linear) {
-      state.insertion_current[position] = ops.neg_inf;
-      state.deletion_current[position] = ops.neg_inf;
+      state.f_next[position] = trace.neg_inf;
+      state.e_next[position] = trace.neg_inf;
     }
   };
 
@@ -1928,22 +1927,22 @@ HWY_NOINLINE bool fill_trace_table(AlignScore endpoint,
                          diagonal == 0 ? 0 : std::min(active.end, diagonal - 1)};
     if (interior.begin <= interior.end) {
       if (linear)
-        fill_diagonal<Score, true>(interior, diagonal, target_extent, state, ops);
+        fill_diagonal<Score, true>(interior, diagonal, target_extent, state, trace);
       else
-        fill_diagonal<Score, false>(interior, diagonal, target_extent, state, ops);
+        fill_diagonal<Score, false>(interior, diagonal, target_extent, state, trace);
     }
     if (diagonal <= target_extent && diagonal <= band)
-      set_cell(0, ops.boundary(diagonal));
+      set_cell(0, trace_boundary(trace, diagonal));
     if (diagonal <= query_extent && diagonal <= band)
-      set_cell(diagonal, ops.boundary(diagonal));
+      set_cell(diagonal, trace_boundary(trace, diagonal));
     if (active.begin <= active.end) {
       if (active.begin != 0)
-        set_cell(active.begin - 1, ops.neg_inf);
-      set_cell(active.end + 1, ops.neg_inf);
+        set_cell(active.begin - 1, trace.neg_inf);
+      set_cell(active.end + 1, trace.neg_inf);
     }
 
-    const auto start = find_start(
-        mode, query_extent, target_extent, diagonal, active, state.diagonal_current, wanted, ops);
+    const auto start =
+        find_start(mode, query_extent, target_extent, diagonal, active, state.h_next, wanted);
     if (start) {
       const isize origin = band_origin(diagonal, band);
       table = TraceTable{.cells = state.directions,
@@ -1955,10 +1954,10 @@ HWY_NOINLINE bool fill_trace_table(AlignScore endpoint,
       return true;
     }
 
-    std::swap(state.diagonal_minus_two, state.diagonal_minus_one);
-    std::swap(state.diagonal_minus_one, state.diagonal_current);
-    std::swap(state.insertion_previous, state.insertion_current);
-    std::swap(state.deletion_previous, state.deletion_current);
+    std::swap(state.h_prev2, state.h_prev1);
+    std::swap(state.h_prev1, state.h_next);
+    std::swap(state.f_prev, state.f_next);
+    std::swap(state.e_prev, state.e_next);
   }
   return false;
 }
