@@ -47,7 +47,7 @@ namespace hn = hwy::HWY_NAMESPACE;
 // neighbours and where it stores the results.
 
 constexpr i32 SATURATED = std::numeric_limits<i32>::max();
-constexpr usize BEST_BLOCK = 16;
+constexpr usize BEST_BLOCK = 32;
 constexpr usize STRIPE_BLOCK_BYTES = 4096;
 constexpr usize STRIP_BYTES = 24 * 1024;
 
