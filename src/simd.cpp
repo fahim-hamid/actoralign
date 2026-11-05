@@ -705,7 +705,8 @@ HWY_NOINLINE void kernel_striped(Seq query,
                                  std::span<AlignScore> output) {
   const ArenaTemp frame(arena);
   Striped<Score, Linear> s = striped_setup<Score, Linear>(query, targets, scoring, mode, arena);
-  // Two targets run as chains for linear gaps; with affine state the pair leaves L1.
+  // Two targets run as chains for linear gaps; an affine pair measured no faster on long
+  // stripes and slower on short ones (KERNEL-ANALYSIS.md, 2026-11-05).
   constexpr usize CHAINS = Linear ? 2 : 1;
   for (usize first = 0; first < targets.size(); first += CHAINS) {
     const usize count = std::min(CHAINS, targets.size() - first);
@@ -2090,7 +2091,23 @@ HWY_EXPORT(simd_trace_fill);
 static constexpr i32 SATURATED = std::numeric_limits<i32>::max();
 static constexpr usize INITIAL_BAND = 63;
 
-// Lanes that passed their width's ceiling are redone at the next width.
+// The kernels of a batch as scored: a pinned kernel runs both passes, an automatic batch is
+// planned here from its targets (see kernel_select).
+static BatchKernels batch_kernels(
+    Kernel kernel, Seq query, Seqs targets, Scoring scoring, Mode mode) {
+  if (kernel != Kernel::Automatic)
+    return BatchKernels{.wide = kernel, .bytes = kernel};
+  usize extent = 0;
+  usize bases = 0;
+  for (const Seq target : targets) {
+    extent = std::max(extent, target.size());
+    bases += target.size();
+  }
+  return kernel_select(query.size(), targets.size(), extent, bases, scoring, mode);
+}
+
+// Lanes that passed their width's ceiling are redone at the next width, as the batch they
+// are: `kernel` is the batch's planned kernel, resolved again for the subset.
 static void redo_saturated(Kernel kernel,
                            bool narrow,
                            Seq query,
@@ -2122,7 +2139,8 @@ void score_batch_as(Kernel kernel,
                     Mode mode,
                     Arena *arena,
                     std::span<AlignScore> output) {
-  HWY_DYNAMIC_DISPATCH(simd_score)(kernel, narrow, query, targets, scoring, mode, arena, output);
+  const Kernel wide = batch_kernels(kernel, query, targets, scoring, mode).wide;
+  HWY_DYNAMIC_DISPATCH(simd_score)(wide, narrow, query, targets, scoring, mode, arena, output);
   if (narrow)
     redo_saturated(kernel, false, query, targets, scoring, mode, arena, output);
 }
@@ -2136,23 +2154,21 @@ void score_batch(Kernel kernel,
                  std::span<AlignScore> output,
                  ByteHint *hint) {
   usize extent = 0;
-  usize bases = 0;
-  for (const Seq target : targets) {
+  for (const Seq target : targets)
     extent = std::max(extent, target.size());
-    bases += target.size();
-  }
   const bool narrow = score_fits_i16(query.size(), extent, scoring, mode);
-  if (kernel == Kernel::Automatic)
-    kernel = kernel_select(query.size(), targets.size(), extent, bases, scoring, mode);
+  const BatchKernels kernels = batch_kernels(kernel, query, targets, scoring, mode);
   // Local scores of unrelated sequences fit a byte, so a local interseq or striped batch tries
   // bytes first and redoes the targets that saturated. The byte pass costs about half a 16-bit
   // pass, so it pays while fewer than half the targets saturate; a query whose batch saturates
   // more than that drops bytes for the rest of its batches through `hint`.
   const bool bytes =
-      mode == Mode::Local && (kernel == Kernel::Interseq || kernel == Kernel::Striped) && narrow &&
+      mode == Mode::Local &&
+      (kernels.wide == Kernel::Interseq || kernels.wide == Kernel::Striped) && narrow &&
       (hint == nullptr || hint->state.load(std::memory_order_relaxed) != BYTES_DROPPED);
   if (bytes) {
-    HWY_DYNAMIC_DISPATCH(simd_score_bytes)(kernel, query, targets, scoring, mode, arena, output);
+    HWY_DYNAMIC_DISPATCH(simd_score_bytes)(
+        kernels.bytes, query, targets, scoring, mode, arena, output);
     usize saturated = 0;
     for (const AlignScore &score : output)
       saturated += score.score == SATURATED;

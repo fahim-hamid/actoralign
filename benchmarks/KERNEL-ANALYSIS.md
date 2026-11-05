@@ -468,3 +468,124 @@ target). It gained 1 to 3 % on query_short local and lost 2 to 9 % on the affine
 long datasets (identity_99 local affine 3.6 to 3.2): the byte pass makes 256 nt queries 8
 segments, and where the gap is large the exit at segment 0 is predictable and the eager pass
 is pure cost.
+
+## Striped affine chains and block size (2026-11-05)
+
+Rejected: two chains for affine striped, with and without a smaller block. The earlier reading
+was that an affine pair leaves L1 (two chains of H, H', E and a profile stripe at 4 KiB each is
+32 KiB); the smaller block was to make the pair fit. Four binaries A/B on one core, 2 s runs,
+two rounds, GCUPS; base is one chain at 4 KiB:
+
+| case | base | 2 chains, 4 KiB | 2 chains, 2 KiB | 1 chain, 2 KiB |
+|---|---|---|---|---|
+| long_uniform local affine (i16) | 9.85 | 9.7 | 9.1 | 8.4 |
+| long_uniform global affine (i16) | 6.8 | 6.8 | 5.6 | 5.3 |
+| uniform_2048 local affine | 11.5 | 11.5 | 10.2 | 9.4 |
+| uniform_2048 global affine | 9.0 | 9.4 | 7.0 | 6.5 |
+| query_long local affine | 24.0 | 24.0 | 21.1 | 19.8 |
+| medium_uniform local affine (i16) | 9.7 | 10.4 | 10.4 | 9.6 |
+| query_short global affine | 7.5 | 10.1 | 10.1 | 7.5 |
+| skewed_lengths local affine | 10.4 | 10.5 | 9.6 | 8.9 |
+| identity_99 local affine | 3.6 | 3.7 | 3.6 | 3.4 |
+
+The pair at 4 KiB is not L1-bound: it matches the single chain on every long stripe and gains
+only on short ones (medium_uniform 7 %, query_short global 35 %), where the planner sends
+affine batches to interseq anyway. Under the low-scoring scheme, where the striped byte pass
+runs to the end, the pair is again within 3 % except query_short local affine, 11 % slower.
+The 2 KiB block costs 8 to 15 % by itself (the single-chain column): twice the block
+boundaries and half the segments per column for the same lazy-F and offer cost. So the
+affine stripe is bound by its own recurrence (the F to H to F chain at 3 cycles per segment
+against 4.2 measured), not by the cache, and the block stays 4 KiB with one affine chain.
+
+## Scheme-aware byte pass (2026-11-05)
+
+The bench takes `--scoring=low`: the schemes 1/-3/-5 (linear) and 1/-3/-5/-2 (affine), under
+which random pairs stay in the logarithmic phase and local scores fit a byte, so the byte pass
+runs to the end instead of aborting at the ceiling. The validation gate passes under it for
+every local dataset (the first gate of a surviving byte pass on long random data). Local
+mode, one core, 2 s runs, GCUPS, default scheme / low scheme:
+
+| case | interseq | striped |
+|---|---|---|
+| uniform_2048 linear (32 targets) | 22.5 / 25.0 | 18.7 / 46.3 |
+| uniform_2048 affine | 16.1 / 16.4 | 10.2 / 26.5 |
+| occupancy linear (16 targets) | 22.8 / 12.7 | 18.7 / 41.7 |
+| long_uniform linear (8 targets) | 12.9 / 6.5 | 20.9 / 42.1 |
+| skewed_lengths linear | 13.8 / 11.0 | 17.6 / 43.1 |
+| query_short linear (256 nt queries) | 18.8 / 31.4 | 9.0 / 20.5 |
+| query_short affine | 23.0 / 23.8 | 7.3 / 16.9 |
+| query_long linear (256 nt targets) | 23.0 / 55.5 | 18.7 / 51.4 |
+| query_long affine | 33.2 / 36.1 | 21.4 / 30.1 |
+| identity_99 linear (saturates) | 25.4 / 25.3 | 21.2 / 22.7 |
+
+Two things. Interseq's byte pass halves on the datasets with 16 or fewer targets per query
+because its byte chains hold 32 targets: the batch that fills a 16-bit chain half fills a byte
+chain, and the planner's occupancy was computed with 16-bit lanes, so the plan called those
+batches dense. And the pinned interseq rows of every self-product dataset carry a hidden cost:
+each query is among its own targets, so exactly one target per batch saturates in bytes and is
+redone at 16 bits on the pinned kernel, which for interseq means one lane of sixteen in one
+chain, about as long as the whole byte pass of a 32-target batch (measurement note below).
+
+The length sweep with distinct query and target sets (64 random queries against 64 random
+targets of the same length, so the byte batch is full and nothing saturates), low scheme,
+GCUPS, interseq / striped, both in bytes:
+
+| length | linear | affine |
+|---|---|---|
+| 256 | 32.4 / 18.4 | 24.1 / 16.5 |
+| 512 | 43.0 / 29.9 | 29.9 / 23.2 |
+| 768 | 45.2 / 37.5 | 31.0 / 26.3 |
+| 1024 | 48.2 / 42.1 | 32.6 / 28.0 |
+| 2048 | 53.7 / 51.0 | 35.0 / 30.6 |
+| 4096 | 56.4 / 55.7 | 36.1 / 32.5 |
+
+A full byte batch is interseq's at every length, by half on short queries and by a few
+percent from 2048 up; the first reading of the self-product sweep, that striped's stripes won
+full batches, was the redo cost. Interseq's byte body runs at 2.1 cycles per vector here,
+near its llvm-mca count. Under the default scheme the same pairs score interseq 13 to 23
+against striped 6 to 20 (bytes abort, then 16 bits), and at 512 and 768 in affine mode, where
+random scores still fit a byte, striped's byte stripes run at half interseq's speed (6.7
+against 12.8 at 512) because lazy-F costs more when the column maximum rises every column.
+
+So an automatic batch resolves to two kernels when it is scored (`BatchKernels` from
+`kernel_select`): `wide`, chosen as before for the planned width, and `bytes` for the local
+byte pass, from the same occupancy computed at the byte width (chains of 32): interseq from
+90 % of a byte batch, or from 70 % for queries of at most 512 rows (the crossovers above:
+striped's share of a full interseq batch is 0.57 to 0.78 at 256 and 512 rows, 0.83 to 0.99
+from 768 up); striped below. The planner cannot know the phase from the scheme, and it does
+not need to: the byte kernel is the better kernel whenever the byte pass survives, and when it
+does not both kernels abort at the ceiling.
+
+The plan no longer resolves the kernel; `score_batch` and `score_batch_as` do, so the targets
+redone at the next width are planned as the batch they are. The first version resolved in the
+plan and the redo kept the batch's kernel, and the self-product datasets showed the cost:
+uniform_2048 local linear automatic read 26 instead of striped's 46 under the low scheme, the
+one self target redone on interseq. Resolved for the subset, the redo of one target is a
+striped batch, and the same holds for a run whose byte pass finds a few true homologs among
+unrelated targets, which is the case the byte pass exists for.
+
+Automatic rows, one core, 2 s runs, before / after, default scheme and low scheme:
+
+| case | default | low |
+|---|---|---|
+| uniform_2048 local linear | 22.4 / 22.6 | 25.1 / 43.4 |
+| uniform_2048 local affine | 16.2 / 16.3 | 16.7 / 27.0 |
+| uniform_4096 local linear | 24.1 / 24.2 | 13.0 / 47.5 |
+| uniform_4096 local affine | 16.3 / 16.4 | 8.5 / 23.3 |
+| occupancy local linear | 22.6 / 22.7 | 12.8 / 42.6 |
+| occupancy local affine | 15.7 / 16.0 | 8.5 / 23.2 |
+| long_uniform local linear | 20.9 / 20.8 | 42.4 / 41.3 |
+| long_uniform local affine | 8.5 / 8.7 | 4.2 / 18.3 |
+| skewed_lengths local linear | 17.7 / 17.7 | 43.3 / 43.4 |
+| query_short local linear | 18.7 / 18.8 | 31.4 / 31.8 |
+| query_long local affine | 32.7 / 33.2 | 36.1 / 36.0 |
+| identity_99 local linear | 25.3 / 25.4 | 25.4 / 25.3 |
+
+On the distinct-pair sweep the automatic rows equal the pinned interseq rows at every length
+under both schemes (full byte batches). Gate: 0 failures under both schemes; unit tests pass.
+
+Measurement note: on the self-product kernel datasets (uniform_*, long_uniform, occupancy,
+skewed_lengths, medium_uniform) the pinned interseq rows pay the one-target redo and read low
+under the low scheme (uniform_2048 local linear 25 against 43 to 54 on a full batch of
+distinct pairs); the `automatic` rows do not. Measure interseq's byte pass on distinct sets
+(`dataset/sweepq` on Richardson, 64 against 64 at one length).

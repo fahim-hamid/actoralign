@@ -28,22 +28,38 @@ constexpr double DENSE_NARROW_LINEAR = 75.0 / 128;
 constexpr double DENSE_NARROW_AFFINE = 55.0 / 128;
 constexpr double DENSE_WIDE_LINEAR = 0.725;
 constexpr double DENSE_WIDE_AFFINE = 0.5;
+// The byte pass, measured the same way at the byte width (the length sweep in
+// benchmarks/KERNEL-ANALYSIS.md): interseq's full byte batch beats striped's byte stripes by
+// a few percent on long queries and by half on short ones, where the stripe's per-column cost
+// dominates, so the crossover sits lower for short queries.
+constexpr usize BYTE_SHORT_ROWS = 512;
+constexpr double DENSE_BYTES_SHORT = 0.7;
+constexpr double DENSE_BYTES = 0.9;
 
 usize batch_width(bool narrow) {
   return 2 * hwy::VectorBytes() / (narrow ? sizeof(i16) : sizeof(i32));
 }
 
-Kernel kernel_select(usize query_len,
-                     usize target_count,
-                     usize target_extent,
-                     usize target_bases,
-                     Scoring scoring,
-                     Mode mode) {
+// Lane occupancy of a batch: the targets' bases over the cells of the chains they fill, each
+// chain `lanes` targets wide and as long as the longest target.
+static double batch_occupancy(usize target_count,
+                              usize target_extent,
+                              usize target_bases,
+                              usize lanes) {
+  const usize physical = align_up(target_count, lanes);
+  return static_cast<double>(target_bases) / (static_cast<double>(physical) * target_extent);
+}
+
+BatchKernels kernel_select(usize query_len,
+                           usize target_count,
+                           usize target_extent,
+                           usize target_bases,
+                           Scoring scoring,
+                           Mode mode) {
   const bool narrow = score_fits_i16(query_len, target_extent, scoring, mode);
   const bool linear = scoring.gap_open == scoring.gap_extend;
-  const usize physical = align_up(target_count, batch_width(narrow) / 2);
-  const double occupancy =
-      static_cast<double>(target_bases) / (static_cast<double>(physical) * target_extent);
+  const usize lanes = batch_width(narrow) / 2;
+  const double occupancy = batch_occupancy(target_count, target_extent, target_bases, lanes);
   const double threshold = narrow ? (linear ? DENSE_NARROW_LINEAR : DENSE_NARROW_AFFINE)
                                   : (linear ? DENSE_WIDE_LINEAR : DENSE_WIDE_AFFINE);
   // Interseq wins every full batch; striped wins sparse ones, where interseq pays for its
@@ -51,7 +67,15 @@ Kernel kernel_select(usize query_len,
   // outweighs the padding.
   const bool dense = occupancy >= threshold;
   const bool sparse_affine = !linear && mode != Mode::Local;
-  return dense || sparse_affine ? Kernel::Interseq : Kernel::Striped;
+  const Kernel wide = dense || sparse_affine ? Kernel::Interseq : Kernel::Striped;
+  // The byte chains hold twice the targets, so a batch that fills the 16-bit chains half
+  // fills them, and striped takes the byte pass of every batch but a full one.
+  const double byte_occupancy =
+      batch_occupancy(target_count, target_extent, target_bases, 2 * lanes);
+  const double byte_threshold = query_len <= BYTE_SHORT_ROWS ? DENSE_BYTES_SHORT : DENSE_BYTES;
+  const bool byte_dense = byte_occupancy >= byte_threshold;
+  const Kernel bytes = byte_dense ? Kernel::Interseq : Kernel::Striped;
+  return BatchKernels{.wide = wide, .bytes = bytes};
 }
 
 BatchPlan batch_plan_make(const SeqStore &queries,
@@ -70,8 +94,6 @@ BatchPlan batch_plan_make(const SeqStore &queries,
   const auto length_at = [&](usize position) {
     return seq_get(targets, plan.order[position]).size();
   };
-  const bool automatic = config.kernel == Kernel::Automatic;
-
   for (usize query_index = 0; query_index < seq_count(queries); ++query_index) {
     const SeqId query{static_cast<u32>(query_index)};
     const usize query_len = seq_get(queries, query).size();
@@ -85,14 +107,7 @@ BatchPlan batch_plan_make(const SeqStore &queries,
       if (config.max_batch != 0)
         width = std::min(width, config.max_batch);
       const usize end = std::min(plan.order.size(), begin + width);
-      Kernel kernel = config.kernel;
-      if (automatic) {
-        usize bases = 0;
-        for (usize position = begin; position < end; ++position)
-          bases += length_at(position);
-        kernel = kernel_select(query_len, end - begin, longest, bases, scoring, config.mode);
-      }
-      plan.batches.push_back({query, kernel, begin, end});
+      plan.batches.push_back({query, config.kernel, begin, end});
       begin = end;
     }
     plan.query_offsets.push_back(plan.batches.size());

@@ -51,6 +51,9 @@ inline const NamedMode MODES[] = {{"local", Mode::Local},
                                   {"query-fixed", Mode::QueryFixed},
                                   {"target-fixed", Mode::TargetFixed}};
 inline const NamedScoring GAPS[] = {{"linear", {2, -1, -2, -2}}, {"affine", {2, -1, -5, -1}}};
+// Low-scoring schemes (`--scoring=low`): random sequences stay in the logarithmic phase, so
+// local scores of long random pairs fit a byte and the byte pass runs to the end.
+inline const NamedScoring GAPS_LOW[] = {{"linear", {1, -3, -5, -5}}, {"affine", {1, -3, -5, -2}}};
 
 inline u32 mode_bit(Mode mode) {
   return 1U << static_cast<u32>(mode);

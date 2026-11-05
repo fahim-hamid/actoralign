@@ -112,12 +112,19 @@ BatchPlan batch_plan_make(const SeqStore &queries,
 AlignResult batch_merge(std::span<AlignResult> results);
 usize batch_width(bool narrow);
 bool score_fits_i16(usize query_len, usize target_len, Scoring scoring, Mode mode);
-Kernel kernel_select(usize query_len,
-                     usize target_count,
-                     usize target_extent,
-                     usize target_bases,
-                     Scoring scoring,
-                     Mode mode);
+// The kernels of an automatic batch: `wide` scores it at its width, `bytes` runs the local byte
+// pass, whose chains hold twice the targets. A batch is resolved when it is scored, so the
+// targets redone at the next width are planned as the smaller batch they are.
+struct BatchKernels {
+  Kernel wide;
+  Kernel bytes;
+};
+BatchKernels kernel_select(usize query_len,
+                           usize target_count,
+                           usize target_extent,
+                           usize target_bases,
+                           Scoring scoring,
+                           Mode mode);
 
 // What a query has learned about scoring its local batches in bytes (see score_batch).
 constexpr u8 BYTES_UNTRIED = 0;

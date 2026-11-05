@@ -4,6 +4,7 @@
 #include <map>
 #include <print>
 #include <regex>
+#include <span>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -126,7 +127,8 @@ static void run(benchmark::State &state, const Case *c) {
 }
 
 static std::vector<Case> make_cases(const std::vector<Dataset> &datasets,
-                                    const std::vector<LibKernel> &libs) {
+                                    const std::vector<LibKernel> &libs,
+                                    std::span<const NamedScoring> schemes) {
   std::vector<Case> cases;
   auto add = [&](const Dataset &dataset,
                  const NamedMode &mode,
@@ -156,7 +158,7 @@ static std::vector<Case> make_cases(const std::vector<Dataset> &datasets,
                      lib});
   };
   for (const Dataset &dataset : datasets)
-    for (const NamedScoring &gaps : GAPS)
+    for (const NamedScoring &gaps : schemes)
       for (const NamedMode &mode : MODES) {
         const bool widths = dataset.name == "medium_uniform" || dataset.name == "long_uniform";
         const bool trace = dataset.name.starts_with("identity") || dataset.name == "medium_uniform";
@@ -326,9 +328,10 @@ int main(int argc, char **argv) {
   const std::string directory = option_take(&argc, argv, "--dataset", "dataset/kernels");
   const std::string validate_filter = option_take(&argc, argv, "--validate", "");
   const bool list_cases = option_take(&argc, argv, "--list", "") == "1";
+  const bool low = option_take(&argc, argv, "--scoring", "default") == "low";
   const std::vector<Dataset> datasets = dataset_discover(directory);
   const std::vector<LibKernel> libs = lib_kernels();
-  const std::vector<Case> cases = make_cases(datasets, libs);
+  const std::vector<Case> cases = make_cases(datasets, libs, low ? GAPS_LOW : GAPS);
   if (list_cases) {
     for (const Case &c : cases)
       std::println("{}", c.name);
