@@ -18,7 +18,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 RESULTS = ROOT / "benchmark-results"
 FUNCTION = re.compile(r"^[0-9a-f]+ <(.*)>:$")
 INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(.*)$")
-KERNEL = re.compile(r"(N_\w+)::kernel_(\w+)<((?:unsigned )?(?:short|int)|signed char), (true|false)(?:, (\d+)ul)?>")
+# The interseq row loops live in interseq_rows since the row-pair restructure.
+KERNEL = re.compile(r"(N_\w+)::(?:kernel_|(?=interseq_rows<))(\w+?)(?:_rows)?<((?:unsigned )?(?:short|int)|signed char), (true|false)(?:, (\d+)ul)?>")
 BRANCH_TARGET = re.compile(r"^(?:0x)?([0-9a-f]+)")
 SHUFFLES = ("vperm", "vpalignr", "vpshuf", "vpunpck", "vinserti", "vextracti", "vpslldq", "vpsrldq", "vpbroadcast",
             "vpmovzx", "vpmovsx", "vpack", "vpblend", "vblend", "vpermq", "vshuf", "vpinsr", "vpextr")

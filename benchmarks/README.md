@@ -12,6 +12,7 @@ under `benchmark-results/`.
 | `benchmark.py counters` | host `perf stat` attached to a kernel case | `counters.csv` |
 | `benchmark.py summary` | medians, spread, speedup, efficiency | `summary.csv`, `kernels_summary.csv` |
 | `asm.py` | inner-loop listings and llvm-mca models | `loops/loops.csv`, `loops/*.s`, `loops/*.mca` |
+| `limits/` | distance to the limit: measured instruction throughput (`opthr.cpp`), bare recurrences (`floor.cpp`), fewest operations per cell (`cellmin.cpp`), Z3 proofs and a bounded check of the reformulations (`proofs.py`, `equivalence.py`) | stdout; see KERNEL-ANALYSIS.md |
 | `plots.py` | figures and one CSV per figure | `figures/` |
 
 ## Build

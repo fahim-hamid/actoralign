@@ -589,3 +589,150 @@ skewed_lengths, medium_uniform) the pinned interseq rows pay the one-target redo
 under the low scheme (uniform_2048 local linear 25 against 43 to 54 on a full batch of
 distinct pairs); the `automatic` rows do not. Measure interseq's byte pass on distinct sets
 (`dataset/sweepq` on Richardson, 64 against 64 at one length).
+
+## Distance to the limit (2026-11-10)
+
+How far each kernel is from what the recurrence and the machine allow, established four ways
+that do not depend on one another. Sources and tools are in `benchmarks/limits/`; everything
+measured is one core of the EPYC 7513 at 3.656 GHz (frequency taken from an `imul` chain, not
+assumed), `uniform_2048`, 16-bit lanes unless stated. One vector is 16 cells; GCUPS = 58.5 /
+cycles per vector.
+
+### 1. What the machine gives (`opthr.cpp`)
+
+Twelve independent copies of one instruction per iteration, 256-bit operands:
+
+| instruction | per cycle |
+|---|---|
+| `vpaddw`, `vpsubw`, `vpmaxuw`, `vpmaxsw`, `vpcmpgtw`, byte forms | 4.0 |
+| `vpsubusw`, `vpaddusw`, `vpaddsw`, `vpsubusb` (saturating) | 2.0 |
+| load, load-op (`vpaddw m256`), `vpmovsxbw m128` | 2.0 |
+| store | 1.0 |
+
+Dispatch is 6 macro-ops per cycle. The saturating forms run on two pipes only, half of what
+llvm-mca's znver3 model assumes, and a 256-bit store costs a whole cycle of store capacity.
+
+### 2. What the kernels do now
+
+Counters (`perf stat -C`, three windows of six events so nothing is multiplexed), share of
+samples inside the DP loop by address against the `asm.py` loop ranges, and the limit of the
+loop's own instruction mix (the largest of instructions / 6, FP uops / 4, saturating / 2,
+loads / 2, stores, and the carried chain's latency over the chains in flight):
+
+| kernel, mode, gaps | GCUPS | cycles/vector | in DP loop | loop cycles/vector | mix limit | loop / limit |
+|---|---|---|---|---|---|---|
+| interseq global linear | 31.0 | 1.89 | 93 % | 1.75 | 1.50 | 86 % |
+| interseq global affine | 19.6 | 2.97 | 94 % | 2.78 | 2.38 | 86 % |
+| interseq local linear | 22.5 | 2.60 | 80 % | 2.08 | 1.75 | 84 % |
+| interseq local affine | 16.3 | 3.59 | 84 % | 3.02 | 2.50 | 83 % |
+| striped global linear | 28.7 | 2.04 | 81 % | 1.65 | 1.25 | 76 % |
+| striped local linear | 18.6 | 3.15 | 64 % | 2.02 | 1.54 | 76 % |
+| striped local affine | 11.4 | 5.11 | 71 % | 3.63 | 3.00 | 83 % |
+| interseq local linear, bytes | 53.5 | 2.18 | 85 % | 1.76 | 1.50 | 85 % |
+
+(The byte row is `pair_2048` under the low scheme, 32 cells per vector.) The compiled loops run
+at 76 to 86 % of the limit of the instructions they contain, with IPC 4.0 to 5.2 on a 6-wide
+core, and for interseq three limits coincide (instruction count, FP uops and the carried
+chain all give 1.5 for global linear), so that figure is what a loop at its bound looks like.
+Nothing in the loops is waste: no vector stack traffic (one scalar stride reload per four
+vectors in interseq affine), register-file stalls 4 to 15 % of cycles, branch misses under
+one per hundred vectors in interseq. The bare loop of the same formulation in `floor.cpp`
+measures 1.85 to 2.04 cycles per vector for interseq global linear against the kernel's 1.89:
+the non-local interseq kernel is its inner loop.
+
+Outside the loop: 7 % in non-local interseq, 16 to 20 % in local interseq (the per-row commit
+9 %, block compares and row setup 7 %, profile build 3 %), 19 % in striped global linear, 24 to
+36 % in local striped (lazy-F, the offer scan, column setup).
+
+### 3. What the recurrence needs (`cellmin.cpp`, `proofs.py`, `equivalence.py`)
+
+`cellmin` enumerates every straight-line program of a given length over add, sub, the unsigned
+saturating add and sub and the signed and unsigned max and min, and tests each on cell inputs
+harvested from real DP matrices, so the absence of a program is a proof for this instruction
+set:
+
+| cell | fewest operations | the kernels use |
+|---|---|---|
+| linear gaps, as stored now (H) | 4 (none with 3 among 1.3 M programs) | 5 |
+| linear gaps, local (floor at zero) | 4 (none with 3) | 5, plus the running maximum |
+| linear gaps, shifted (Y, below) | 3 (none with 2) | |
+| affine gaps, as stored now | 8 (none with 7 among 91 G programs, eight shards) | 8 |
+| affine gaps, shifted, nine encodings of E and F | 6 (none with 5) | |
+
+The shifted form adds the potential x(i + j) to every cell, x the extension penalty:
+Y = H + x(i + j). A gap step then costs nothing, a diagonal step gains 2x (folded into the
+profile), and what is left of the gap arithmetic is one subtraction of c = open - extend per
+cell:
+
+    Y(i,j)  = max(Y(i-1,j-1) + s + 2x, Ey(i,j), Fy(i,j))
+    Ey(i,j) = max(Y(i,j-1) - c, Ey(i,j-1))        linear gaps: Ey = Y(i,j-1), no arithmetic
+    Fy(i,j) = max(Y(i-1,j) - c, Fy(i-1,j))
+
+`proofs.py` proves the inductive step with Z3 over unbounded integers for every position and
+every scheme with open <= extend <= 0; `equivalence.py` checks every cell and every mode's
+score for all pairs of sequences up to length 5 over two letters, 36 schemes and the four
+non-local modes (553 536 alignments, 9.6 M cells), and that Y, Ey and Fy never fall below
+-3c - x, so a constant bias keeps them unsigned. The span is match * shorter + x * (rows +
+columns) + 3c, the same order as the present one, so the 16-bit range is unchanged. It does
+not apply to local mode: the floor would move with the antidiagonal and the running maximum
+would need the shift taken out per cell, which costs more than it saves.
+
+Two identities are proved for 16-bit vectors as well: the carried gap need not pass through H,
+max(subus(max(t, f), o), subus(f, x)) = max(subus(t, o), subus(f, min(o, x))), which takes the
+affine chain from three operations to two in the present encoding; and one saturating
+subtract serves both neighbours of a linear cell, max(subus(l, g), subus(u, g)) =
+subus(max(l, u), g).
+
+### 4. What each formulation costs on this core (`floor.cpp`)
+
+The bare recurrences in the kernels' shapes (same strips, profile stream, chains), nothing
+around them; ranges over three builds, cycles per vector:
+
+| shape | as now | two rows per pass | shifted | shifted, two rows |
+|---|---|---|---|---|
+| interseq linear, 2 chains | 1.85 to 2.04 | 1.58 to 1.64 | 1.56 to 1.67 | 1.20 to 1.27 |
+| interseq affine, 2 chains | 2.85 to 3.24 | 2.58 to 2.65 | 2.59 to 2.69 | 2.12 to 2.31 |
+| interseq linear, 1 chain (row pair) | | 1.74 | | 1.32 |
+| striped linear, 2 chains | 1.77 to 1.83 | | 1.39 to 1.54 | |
+| striped affine, 1 chain | 3.38 | | 2.54 to 2.59 | |
+
+and within the present encoding: the short affine chain 2.85 to 2.90 (striped, from 3.38);
+one subtract per linear cell 1.81 to 1.87 (from 1.85 to 2.04) and 2.06 in local form (from
+2.18); plain instead of saturating subtracts 1.86 to 1.94, no gain; the carried gap joined
+last so its chain is two operations instead of three 1.93, no gain; strips of 48 to 288
+columns within 4 % of each other.
+
+### 5. Where that leaves each kernel
+
+Absolute floor = the proved operation count plus the profile fetch, at 4 FP uops per cycle,
+with two rows per pass so the stores are not the limit:
+
+| cell | floor, cycles (GCUPS) | best formulation measured bare | kernel now | kernel / floor |
+|---|---|---|---|---|
+| non-local linear | 1.00 (58) | 1.20 to 1.27 (46 to 49) | 1.89 (31.0) | 53 % |
+| non-local affine | 1.75 (33) | 2.12 to 2.31 (25 to 28) | 2.97 (19.6) | 59 % |
+| local linear | 1.50 (39) | 2.06 (28) | 2.60 (22.5) | 58 % |
+| local affine | 2.50 (23) | present form | 3.59 (16.3) | 70 % |
+
+So the earlier conclusion, that the kernels are at their limit, holds for the loops as
+written (section 2) and not for the formulation. What the measurements say is left, largest
+first:
+
+1. **Non-local modes, shifted recurrence with two rows per pass.** Interseq global linear
+   31 to about 44 (bare 46 to 49, less the 7 % outside the loop), global affine 19.6 to about
+   25; striped global linear's loop 15 to 22 % shorter. Costs: the profile holds s + 2x (must
+   fit a byte), boundaries and the bottom and right offers carry the shift, the width test
+   changes formula. Local mode keeps the present form.
+2. **Two rows per pass for two chains, present encoding.** The row pair exists for one chain;
+   with two chains it halves the stores and a quarter of the loads: 1.89 to about 1.6 (31 to
+   about 35), affine 2.97 to about 2.6. Non-local modes; local needs the first row stored
+   and was not measured.
+3. **Short carried chain in striped affine**, any mode, present encoding: the main loop 15 %
+   shorter (it is 52 to 71 % of striped affine time).
+4. **Local mode outside the loop**: 16 to 36 % of cycles are the commit, the offer scan and
+   lazy-F. The loop itself has 5 % (one subtract).
+
+Checked and found not to cost anything: strip width against L1 (the real kernel is flat from
+48 to 384 columns in bytes and words, though byte mode misses L1 on 0.45 loads per vector:
+the streams are prefetched); the two-pipe saturating subtracts; the association of the carried
+gap; stack traffic.

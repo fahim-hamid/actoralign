@@ -153,6 +153,7 @@ Tools: `llvm-objdump`, `llvm-mca` (znver3), `perf stat` and `perf annotate` on t
 | `benchmarks/executors.cpp` | `actoralign-executors`: direct loop and `std::thread` pool over the production plan |
 | `benchmarks/benchmark.py` | `kernels`, `executors`, `run`, `counters`, `status`, `summary` |
 | `benchmarks/asm.py` | loop extraction and llvm-mca, `loops.csv` |
+| `benchmarks/limits/` | standalone limit study: `opthr.cpp`, `floor.cpp`, `cellmin.cpp`, `proofs.py`, `equivalence.py` (not built by CMake; compile lines in each file) |
 | `benchmarks/plots.py` | figures and per-figure CSV from the CSV files |
 | `benchmarks/benchmark.toml` | datasets and the experiment table |
 | `benchmarks/Dockerfile` | toolchain, competitor tools and libraries, llvm tools, matplotlib |
