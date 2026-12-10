@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <limits>
 #include <vector>
 
 #include "seq.h"
@@ -150,6 +151,15 @@ void score_batch_as(Kernel kernel,
                     Mode mode,
                     Arena *arena,
                     std::span<AlignScore> output);
+// The local byte pass alone, for measurement: a target whose score passed a byte keeps
+// SCORE_SATURATED instead of being redone at 16 bits.
+constexpr i32 SCORE_SATURATED = std::numeric_limits<i32>::max();
+void score_batch_bytes(Kernel kernel,
+                       Seq query,
+                       Seqs targets,
+                       Scoring scoring,
+                       Arena *arena,
+                       std::span<AlignScore> output);
 Alignment traceback(Seq query,
                     Seq target,
                     AlignScore endpoint,

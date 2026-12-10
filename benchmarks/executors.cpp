@@ -15,6 +15,8 @@ struct Work {
   std::vector<Seq> targets;
 };
 
+// `dataset/mode/gaps/executor/tN/batchN`: `direct` scores in the calling thread, `pool` in N
+// threads bound in the runtime's worker order.
 struct ExecutorCase {
   std::string name;
   const Dataset *dataset;
@@ -22,6 +24,7 @@ struct ExecutorCase {
   Scoring scoring;
   usize threads;
   usize max_batch;
+  bool pool;
 };
 
 static std::vector<Work> plan_work(const ExecutorCase &c) {
@@ -58,7 +61,7 @@ static void run(benchmark::State &state, const ExecutorCase *c) {
   std::vector<std::vector<AlignScore>> scores(c->threads);
   for (auto _ : state) {
     std::atomic<usize> next = 0;
-    if (c->threads == 1) {
+    if (!c->pool) {
       score_all(*c, work, &next, &arenas[0], &scores[0]);
       continue;
     }
@@ -74,35 +77,40 @@ static void run(benchmark::State &state, const ExecutorCase *c) {
   state.counters["batches"] = static_cast<double>(work.size());
 }
 
+static ExecutorCase case_parse(const std::string &name,
+                               std::map<std::string, Dataset> *datasets,
+                               const std::string &directory) {
+  const std::vector<std::string> fields = case_fields(name, 6, 6);
+  if (fields[3] != "direct" && fields[3] != "pool")
+    fatal("unknown executor {}; one of direct pool", fields[3]);
+  const usize threads = case_number(fields[4], "t");
+  const usize available =
+      os_worker_cpus().empty() ? std::thread::hardware_concurrency() : os_worker_cpus().size();
+  if (threads == 0 || threads > available)
+    fatal("case {} wants {} threads, {} are available", name, threads, available);
+  if (fields[3] == "direct" && threads != 1)
+    fatal("case {}: the direct executor has one thread", name);
+  return {name,
+          &dataset_get(datasets, directory, fields[0]),
+          case_named(MODES, "mode", fields[1]).mode,
+          case_named(GAPS, "gap model", fields[2]).scoring,
+          threads,
+          case_number(fields[5], "batch"),
+          fields[3] == "pool"};
+}
+
 } // namespace actoralign
 
 int main(int argc, char **argv) {
   using namespace actoralign;
   const std::string directory = option_take(&argc, argv, "--dataset", "dataset/kernels");
-  const std::vector<Dataset> datasets = dataset_discover(directory);
-  const usize available =
-      os_worker_cpus().empty() ? std::thread::hardware_concurrency() : os_worker_cpus().size();
+  const std::vector<std::string> names = option_take_all(&argc, argv, "--case");
+  if (names.empty())
+    fatal("no cases; pass --case=dataset/mode/gaps/direct|pool/tN/batchN, once per case");
+  std::map<std::string, Dataset> datasets;
   std::vector<ExecutorCase> cases;
-  for (const Dataset &dataset : datasets)
-    for (const NamedScoring &gaps : GAPS)
-      for (const NamedMode &mode : {MODES[0], MODES[1]})
-        for (const usize threads : {1, 2, 4, 8, 16, 32, 64})
-          for (const usize batch : {0, 1, 4, 16, 64}) {
-            if (threads > available)
-              continue;
-            cases.push_back({std::format("{}/{}/{}/{}/t{}/batch{}",
-                                         dataset.name,
-                                         mode.name,
-                                         gaps.name,
-                                         threads == 1 ? "direct" : "pool",
-                                         threads,
-                                         batch),
-                             &dataset,
-                             mode.mode,
-                             gaps.scoring,
-                             threads,
-                             batch});
-          }
+  for (const std::string &name : names)
+    cases.push_back(case_parse(name, &datasets, directory));
   for (const ExecutorCase &c : cases)
     benchmark::RegisterBenchmark(c.name, run, &c)->Unit(benchmark::kMillisecond)->UseRealTime();
   benchmark::Initialize(&argc, argv);

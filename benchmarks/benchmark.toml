@@ -1,102 +1,256 @@
-# Datasets and experiments for benchmark.py. Paths are relative to the repository root.
-# A dataset aligns `query` against `target`; `fasta` is shorthand for both. `queries` and
-# `targets` take the first N records of each file.
+# Datasets and the nine paper experiments for benchmark.py. PLAN.md says why each one exists.
+#
+# Dataset fields: `pair` (stem of `_query.fasta` and `_target.fasta`), `fasta` (one file aligned
+# against itself), or `query` and `target`; `queries` and `targets` take the first N records.
+# Paths are relative to the repository root.
 
 [datasets]
-human-500-5000 = { fasta = "dataset/human/human_genes_500_5000.fasta" }
-human-500-70000 = { fasta = "dataset/human/human_genes_500_70000.fasta" }
-human-10000-30000 = { fasta = "dataset/human/human_genes_10000_30000.fasta" }
-human-10000-30000-q40 = { fasta = "dataset/human/human_genes_10000_30000.fasta", queries = 40 }
-human-50000-70000-q100 = { fasta = "dataset/human/human_genes_50000_70000.fasta", queries = 100 }
+pair_128 = { pair = "dataset/kernels/pair_128" }
+pair_256 = { pair = "dataset/kernels/pair_256" }
+pair_512 = { pair = "dataset/kernels/pair_512" }
+pair_1024 = { pair = "dataset/kernels/pair_1024" }
+pair_2048 = { pair = "dataset/kernels/pair_2048" }
+pair_4096 = { pair = "dataset/kernels/pair_4096" }
+pair_8192 = { pair = "dataset/kernels/pair_8192" }
+mixed = { pair = "dataset/kernels/mixed" }
+identity_50 = { pair = "dataset/kernels/identity_50" }
+identity_80 = { pair = "dataset/kernels/identity_80" }
+identity_95 = { pair = "dataset/kernels/identity_95" }
+identity_99 = { pair = "dataset/kernels/identity_99" }
+many_256 = { pair = "dataset/kernels/many_256" }
+many_1024 = { pair = "dataset/kernels/many_1024" }
+many_256-q512 = { pair = "dataset/kernels/many_256", queries = 512 }
+many_1024-q128 = { pair = "dataset/kernels/many_1024", queries = 128 }
+many_256-q1 = { pair = "dataset/kernels/many_256", queries = 1 }
+many_1024-q1 = { pair = "dataset/kernels/many_1024", queries = 1 }
 reads-short = { query = "dataset/reads/reads_short.fasta", target = "dataset/human/human_genes_500_5000.fasta" }
-reads-long = { query = "dataset/reads/reads_long.fasta", target = "dataset/human/human_genes_10000_30000.fasta" }
-tiny-many = { fasta = "dataset/kernels/tiny_many.fasta" }
-short-many = { fasta = "dataset/kernels/short_many.fasta" }
-medium-uniform = { fasta = "dataset/kernels/medium_uniform.fasta" }
-uniform-2048 = { fasta = "dataset/kernels/uniform_2048.fasta" }
-uniform-4096 = { fasta = "dataset/kernels/uniform_4096.fasta" }
-long-uniform = { fasta = "dataset/kernels/long_uniform.fasta" }
+human-500-5000 = { fasta = "dataset/human/human_genes_500_5000.fasta" }
+human-500-5000-q400 = { fasta = "dataset/human/human_genes_500_5000.fasta", queries = 400 }
+human-500-5000-q5 = { fasta = "dataset/human/human_genes_500_5000.fasta", queries = 5 }
+human-10000-30000-q10 = { fasta = "dataset/human/human_genes_10000_30000.fasta", queries = 10 }
+human-10000-30000-q2t40 = { fasta = "dataset/human/human_genes_10000_30000.fasta", queries = 2, targets = 40 }
+human-50000-70000-q50 = { fasta = "dataset/human/human_genes_50000_70000.fasta", queries = 50 }
 
-# Experiment fields: datasets, modes, gaps (linear, affine), threads, stages (score, or an output
-# format with traceback), batch (max batch size, 0 automatic), cpusets (CPU lists; empty means
-# inherited), tools, repeat (timed trials), queries_per_thread (weak scaling).
+# An experiment is a list of parts; a part is one harness and the cross product of its fields.
+#
+#   kernels    datasets, modes, gaps, kernels (ours and libraries), widths (auto, i8, i16, i32),
+#              batch (limit, 0 automatic), trace. One pinned core, in process.
+#   executors  datasets, modes, gaps, threads, batch. Direct loop at one thread, thread pool above.
+#   process    datasets, modes, gaps, threads, batch, stages (score, or an output format with
+#              traceback), tools, placement (packed, split; empty means inherited), repeat.
 
 [[experiment]]
+id = 1
+name = "grid"
+title = "Kernels and libraries at 2048 nt, one core"
+
+[[experiment.part]]
+harness = "kernels"
+datasets = ["pair_2048"]
+modes = ["local", "global", "overlap", "query-fixed", "target-fixed"]
+gaps = ["linear", "affine"]
+kernels = ["striped", "scan", "antidiagonal", "interseq", "automatic",
+           "parasail-striped", "parasail-scan", "ssw", "opal", "ksw2", "wfa2"]
+
+[[experiment]]
+id = 2
+name = "length"
+title = "Throughput against sequence length, one core"
+
+[[experiment.part]]
+harness = "kernels"
+datasets = ["pair_128", "pair_256", "pair_512", "pair_1024", "pair_2048", "pair_4096", "pair_8192", "mixed"]
+modes = ["local", "global"]
+gaps = ["linear", "affine"]
+kernels = ["striped", "scan", "antidiagonal", "interseq", "automatic",
+           "parasail-striped", "parasail-scan", "ssw", "opal"]
+
+[[experiment]]
+id = 3
+name = "width"
+title = "Score width and lane occupancy, one core"
+
+[[experiment.part]]
+harness = "kernels"
+datasets = ["pair_256", "pair_2048", "identity_99"]
+modes = ["local", "global"]
+gaps = ["linear", "affine"]
+kernels = ["interseq", "striped"]
+widths = ["auto", "i8", "i16", "i32"]
+
+[[experiment.part]]
+harness = "kernels"
+datasets = ["pair_2048"]
+modes = ["local", "global"]
+gaps = ["linear", "affine"]
+kernels = ["interseq"]
+batch = [1, 2, 4, 8, 16, 32, 0]
+
+[[experiment]]
+id = 4
+name = "identity"
+title = "Throughput against identity, with and without traceback, one core"
+
+[[experiment.part]]
+harness = "kernels"
+datasets = ["identity_50", "identity_80", "identity_95", "identity_99"]
+modes = ["local", "global"]
+gaps = ["affine"]
+kernels = ["automatic", "parasail-striped", "parasail-scan", "wfa2"]
+trace = [false, true]
+
+[[experiment]]
+id = 5
 name = "scaling"
-datasets = ["human-500-5000", "human-10000-30000-q40"]
+title = "Strong scaling, score only"
+
+# Sized so that 64 threads still run for seconds: about 2e12 cells, minutes at one thread.
+[[experiment.part]]
+harness = "process"
+datasets = ["human-500-5000-q400"]
 modes = ["local", "global"]
 gaps = ["linear", "affine"]
 threads = [1, 2, 4, 8, 16, 32, 64]
 stages = ["score"]
 repeat = 3
 
-[[experiment]]
-name = "scaling-reads"
+[[experiment.part]]
+harness = "process"
+datasets = ["human-10000-30000-q10"]
+modes = ["local"]
+gaps = ["linear", "affine"]
+threads = [1, 2, 4, 8, 16, 32, 64]
+stages = ["score"]
+repeat = 3
+
+[[experiment.part]]
+harness = "process"
 datasets = ["reads-short"]
 modes = ["query-fixed"]
 gaps = ["linear", "affine"]
 threads = [1, 2, 4, 8, 16, 32, 64]
 stages = ["score"]
+repeat = 3
+
+# The ideal line: the same batches on a thread pool, no actors, no input or output.
+[[experiment.part]]
+harness = "executors"
+datasets = ["human-500-5000-q400"]
+modes = ["local"]
+gaps = ["linear", "affine"]
+threads = [1, 2, 4, 8, 16, 32, 64]
+repetitions = 3
 
 [[experiment]]
+id = 6
+name = "overhead"
+title = "Cost of the actor runtime against a thread pool"
+
+# 64 threads on the whole sets (1.1e12 cells, about a second); 1 and 8 threads on the first
+# queries of the same sets, so that a trial stays under a minute. GCUPS is per cell either way.
+[[experiment.part]]
+harness = "executors"
+datasets = ["many_256", "many_1024"]
+modes = ["local"]
+gaps = ["affine"]
+threads = [64]
+batch = [1, 4, 16, 64, 0]
+
+[[experiment.part]]
+harness = "executors"
+datasets = ["many_256-q512", "many_1024-q128"]
+modes = ["local"]
+gaps = ["affine"]
+threads = [1, 8]
+batch = [1, 4, 16, 64, 0]
+repetitions = 3
+
+[[experiment.part]]
+harness = "process"
+datasets = ["many_256", "many_1024"]
+modes = ["local"]
+gaps = ["affine"]
+threads = [64]
+batch = [1, 4, 16, 64, 0]
+stages = ["score"]
+
+[[experiment.part]]
+harness = "process"
+datasets = ["many_256-q512", "many_1024-q128"]
+modes = ["local"]
+gaps = ["affine"]
+threads = [1, 8]
+batch = [1, 4, 16, 64, 0]
+stages = ["score"]
+repeat = 3
+
+# One query: start-up and parsing, subtracted in the table's net column.
+[[experiment.part]]
+harness = "process"
+datasets = ["many_256-q1", "many_1024-q1"]
+modes = ["local"]
+gaps = ["affine"]
+threads = [1, 8, 64]
+stages = ["score"]
+
+[[experiment]]
+id = 7
 name = "sockets"
-datasets = ["human-500-5000"]
+title = "One socket against two"
+
+[[experiment.part]]
+harness = "process"
+datasets = ["human-500-5000-q400"]
 modes = ["local"]
 gaps = ["linear"]
 threads = [16, 32]
-cpusets = ["0-31", "0-15,32-47"]
+placement = ["packed", "split"]
 stages = ["score"]
 
 [[experiment]]
-name = "weak"
-datasets = ["human-500-70000"]
-modes = ["local"]
-gaps = ["linear"]
-threads = [1, 2, 4, 8, 16, 32, 64]
-queries_per_thread = 4
-stages = ["score"]
-repeat = 3
+id = 8
+name = "program"
+title = "Whole program at 64 cores, by output"
 
-[[experiment]]
-name = "headline"
-datasets = ["human-50000-70000-q100", "human-10000-30000"]
-modes = ["local", "global"]
-gaps = ["linear", "affine"]
-threads = [64]
-stages = ["score", "paf"]
-repeat = 3
-
-[[experiment]]
-name = "formats"
+[[experiment.part]]
+harness = "process"
 datasets = ["human-500-5000"]
-modes = ["local"]
-gaps = ["linear", "affine"]
-threads = [64]
-stages = ["score", "paf", "sam", "bam", "blast-xml", "emboss-pair"]
-
-[[experiment]]
-name = "caf"
-datasets = ["short-many", "medium-uniform"]
 modes = ["local", "global"]
 gaps = ["linear", "affine"]
-threads = [1, 2, 4, 8, 16, 32, 64]
-batch = [0, 1, 4, 16, 64]
-stages = ["score"]
+threads = [64]
+stages = ["score", "paf", "sam", "bam"]
 
-[[experiment]]
-name = "memory"
-datasets = ["tiny-many", "short-many", "medium-uniform", "uniform-2048", "uniform-4096", "long-uniform", "reads-long"]
-modes = ["local"]
-gaps = ["linear"]
+[[experiment.part]]
+harness = "process"
+datasets = ["human-50000-70000-q50"]
+modes = ["local", "global"]
+gaps = ["affine"]
 threads = [64]
 stages = ["score", "paf"]
+repeat = 3
 
 [[experiment]]
+id = 9
 name = "tools"
-datasets = ["human-500-5000", "human-10000-30000-q40"]
+title = "Other programs, local alignment with traceback"
+
+[[experiment.part]]
+harness = "process"
+datasets = ["human-500-5000-q400", "human-10000-30000-q10"]
 modes = ["local"]
 gaps = ["linear", "affine"]
-threads = [1, 32, 64]
+threads = [64]
 stages = ["paf"]
-tools = ["actoralign", "sw-actors", "parasail", "seqan", "swipe", "blast"]
+tools = ["actoralign", "sw-actors", "parasail", "seqan", "swipe"]
+repeat = 3
+
+# One thread on small subsets: the slowest program runs at under 0.1 GCUPS per core.
+[[experiment.part]]
+harness = "process"
+datasets = ["human-500-5000-q5", "human-10000-30000-q2t40"]
+modes = ["local"]
+gaps = ["linear", "affine"]
+threads = [1]
+stages = ["paf"]
+tools = ["actoralign", "sw-actors", "parasail", "seqan", "swipe"]
 repeat = 3

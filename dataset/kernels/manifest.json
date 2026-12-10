@@ -1,95 +1,95 @@
 {
-  "generator": "actoralign-kernel-v2",
+  "generator": "actoralign-kernel-v3",
   "cases": [
     {
-      "name": "tiny_many",
-      "description": "uniform 128 nt self-product",
-      "query": "tiny_many.fasta",
-      "target": "tiny_many.fasta",
-      "queries": 512,
-      "targets": 512,
-      "cells": 4294967296
+      "name": "pair_128",
+      "description": "128 nt random queries against random targets",
+      "query": "pair_128_query.fasta",
+      "target": "pair_128_target.fasta",
+      "queries": 64,
+      "targets": 64,
+      "cells": 67108864
     },
     {
-      "name": "short_many",
-      "description": "uniform 256 nt self-product",
-      "query": "short_many.fasta",
-      "target": "short_many.fasta",
-      "queries": 256,
-      "targets": 256,
-      "cells": 4294967296
+      "name": "pair_256",
+      "description": "256 nt random queries against random targets",
+      "query": "pair_256_query.fasta",
+      "target": "pair_256_target.fasta",
+      "queries": 64,
+      "targets": 64,
+      "cells": 268435456
     },
     {
-      "name": "medium_uniform",
-      "description": "uniform 1024 nt self-product",
-      "query": "medium_uniform.fasta",
-      "target": "medium_uniform.fasta",
+      "name": "pair_512",
+      "description": "512 nt random queries against random targets",
+      "query": "pair_512_query.fasta",
+      "target": "pair_512_target.fasta",
+      "queries": 64,
+      "targets": 64,
+      "cells": 1073741824
+    },
+    {
+      "name": "pair_1024",
+      "description": "1024 nt random queries against random targets",
+      "query": "pair_1024_query.fasta",
+      "target": "pair_1024_target.fasta",
       "queries": 64,
       "targets": 64,
       "cells": 4294967296
     },
     {
-      "name": "uniform_2048",
-      "description": "uniform 2048 nt self-product",
-      "query": "uniform_2048.fasta",
-      "target": "uniform_2048.fasta",
-      "queries": 32,
-      "targets": 32,
-      "cells": 4294967296
+      "name": "pair_2048",
+      "description": "2048 nt random queries against random targets",
+      "query": "pair_2048_query.fasta",
+      "target": "pair_2048_target.fasta",
+      "queries": 64,
+      "targets": 64,
+      "cells": 17179869184
     },
     {
-      "name": "uniform_4096",
-      "description": "uniform 4096 nt self-product",
-      "query": "uniform_4096.fasta",
-      "target": "uniform_4096.fasta",
+      "name": "pair_4096",
+      "description": "4096 nt random queries against random targets",
+      "query": "pair_4096_query.fasta",
+      "target": "pair_4096_target.fasta",
       "queries": 16,
-      "targets": 16,
-      "cells": 4294967296
+      "targets": 64,
+      "cells": 17179869184
     },
     {
-      "name": "long_uniform",
-      "description": "uniform 8192 nt self-product",
-      "query": "long_uniform.fasta",
-      "target": "long_uniform.fasta",
-      "queries": 8,
-      "targets": 8,
-      "cells": 4294967296
+      "name": "pair_8192",
+      "description": "8192 nt random queries against random targets",
+      "query": "pair_8192_query.fasta",
+      "target": "pair_8192_target.fasta",
+      "queries": 4,
+      "targets": 64,
+      "cells": 17179869184
     },
     {
-      "name": "skewed_lengths",
-      "description": "log-uniform lengths 128 to 8192 nt",
-      "query": "skewed_lengths.fasta",
-      "target": "skewed_lengths.fasta",
+      "name": "many_256",
+      "description": "4096 x 4096 random sequences of 256 nt",
+      "query": "many_256_query.fasta",
+      "target": "many_256_target.fasta",
+      "queries": 4096,
+      "targets": 4096,
+      "cells": 1099511627776
+    },
+    {
+      "name": "many_1024",
+      "description": "1024 x 1024 random sequences of 1024 nt",
+      "query": "many_1024_query.fasta",
+      "target": "many_1024_target.fasta",
+      "queries": 1024,
+      "targets": 1024,
+      "cells": 1099511627776
+    },
+    {
+      "name": "mixed",
+      "description": "log-uniform lengths 128 to 8192 nt on both sides",
+      "query": "mixed_query.fasta",
+      "target": "mixed_target.fasta",
       "queries": 64,
       "targets": 64,
       "cells": 15967607769
-    },
-    {
-      "name": "query_short",
-      "description": "short queries against long targets",
-      "query": "query_short_query.fasta",
-      "target": "query_short_target.fasta",
-      "queries": 64,
-      "targets": 64,
-      "cells": 4294967296
-    },
-    {
-      "name": "query_long",
-      "description": "long queries against short targets",
-      "query": "query_long_query.fasta",
-      "target": "query_long_target.fasta",
-      "queries": 64,
-      "targets": 64,
-      "cells": 4294967296
-    },
-    {
-      "name": "occupancy",
-      "description": "2048 nt pairs for interseq batch limits 1 to 16",
-      "query": "occupancy.fasta",
-      "target": "occupancy.fasta",
-      "queries": 16,
-      "targets": 16,
-      "cells": 1073741824
     },
     {
       "name": "identity_50",

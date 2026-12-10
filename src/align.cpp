@@ -21,17 +21,17 @@ bool score_fits_i16(usize query_len, usize target_len, Scoring scoring, Mode mod
   return maximum - minimum <= std::numeric_limits<u16>::max() - scoring.match;
 }
 
-// Lane occupancy at which a batch stops paying for interseq's padding lanes: the measured
-// crossover against striped on uniform_2048 batches, per width and gap model (the occupancy
-// sweep in benchmarks/KERNEL-ANALYSIS.md).
+// Lane occupancy at which a batch stops paying for interseq's padding lanes: the crossover
+// against striped, measured on Zen 3 by sweeping the occupancy of batches of 2048 nt targets,
+// per width and gap model.
 constexpr double DENSE_NARROW_LINEAR = 75.0 / 128;
 constexpr double DENSE_NARROW_AFFINE = 55.0 / 128;
 constexpr double DENSE_WIDE_LINEAR = 0.725;
 constexpr double DENSE_WIDE_AFFINE = 0.5;
-// The byte pass, measured the same way at the byte width (the length sweep in
-// benchmarks/KERNEL-ANALYSIS.md): interseq's full byte batch beats striped's byte stripes by
-// a few percent on long queries and by half on short ones, where the stripe's per-column cost
-// dominates, so the crossover sits lower for short queries.
+// The byte pass, measured the same way at the byte width over query lengths: interseq's full
+// byte batch beats striped's byte stripes by a few percent on long queries and by half on short
+// ones, where the stripe's per-column cost dominates, so the crossover sits lower for short
+// queries.
 constexpr usize BYTE_SHORT_ROWS = 512;
 constexpr double DENSE_BYTES_SHORT = 0.7;
 constexpr double DENSE_BYTES = 0.9;

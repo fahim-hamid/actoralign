@@ -12,22 +12,20 @@ ROOT = pathlib.Path(__file__).resolve().parent
 DATASET = ROOT.parent
 LINE_WIDTH = 80
 
-UNIFORM = {"tiny_many": 128, "short_many": 256, "medium_uniform": 1024, "uniform_2048": 2048,
-           "uniform_4096": 4096, "long_uniform": 8192}
+# Queries per pair set; every set has 64 targets, which fills the 32 byte lanes twice, and no set
+# exceeds 1.7e10 cells.
+PAIRS = {128: 64, 256: 64, 512: 64, 1024: 64, 2048: 64, 4096: 16, 8192: 4}
+# Large enough that a 64-thread process run lasts about a second (1.1e12 cells each).
+MANY = {256: 4096, 1024: 1024}
 IDENTITIES = (50, 80, 95, 99)
+MIXED = [round(128 * math.pow(64, index / 63)) for index in range(64)]
 
-CASES = [{"name": name, "description": f"uniform {length} nt self-product",
-          "query": [length] * (65536 // length)} for name, length in UNIFORM.items()]
-CASES += [
-    {"name": "skewed_lengths", "description": "log-uniform lengths 128 to 8192 nt",
-     "query": [round(128 * math.pow(64, index / 63)) for index in range(64)]},
-    {"name": "query_short", "description": "short queries against long targets",
-     "query": [256] * 64, "target": [4096] * 64},
-    {"name": "query_long", "description": "long queries against short targets",
-     "query": [4096] * 64, "target": [256] * 64},
-    {"name": "occupancy", "description": "2048 nt pairs for interseq batch limits 1 to 16",
-     "query": [2048] * 16},
-]
+CASES = [{"name": f"pair_{length}", "description": f"{length} nt random queries against random targets",
+          "query": [length] * queries, "target": [length] * 64} for length, queries in PAIRS.items()]
+CASES += [{"name": f"many_{length}", "description": f"{count} x {count} random sequences of {length} nt",
+           "query": [length] * count, "target": [length] * count} for length, count in MANY.items()]
+CASES += [{"name": "mixed", "description": "log-uniform lengths 128 to 8192 nt on both sides",
+           "query": MIXED, "target": MIXED}]
 CASES += [{"name": f"identity_{identity}", "identity": identity / 100,
            "description": f"one 8192 nt query against 32 copies at {identity} % identity",
            "query": [8192], "target": [8192] * 32} for identity in IDENTITIES]
@@ -35,9 +33,6 @@ CASES += [{"name": f"identity_{identity}", "identity": identity / 100,
 READS = (
     {"name": "reads_short", "source": "human/human_genes_500_5000.fasta", "count": 4000,
      "length": (150, 150), "error": 0.01, "description": "150 nt reads with 1 % substitutions"},
-    {"name": "reads_long", "source": "human/human_genes_10000_30000.fasta", "count": 400,
-     "length": (5000, 20000), "error": 0.05,
-     "description": "5 to 20 knt reads with 5 % errors (3 % substitutions, 1 % insertions, 1 % deletions)"},
 )
 
 
@@ -95,24 +90,19 @@ def synthetic_files():
             rng = random.Random(seed_for(name, "target"))
             targets = [(mutate(rng, queries[0][0], divergence * 0.7, divergence * 0.15, divergence * 0.15),
                         f"|identity={case['identity']}") for _ in case["target"]]
-        elif "target" in case:
+        else:
             rng = random.Random(seed_for(name, "target"))
             targets = [(random_sequence(rng, length), "") for length in case["target"]]
-        else:
-            targets = None
-        query_file = f"{name}_query.fasta" if targets else f"{name}.fasta"
-        files[query_file] = fasta_text(f"{name}_query" if targets else name, queries)
-        target_file = query_file
-        if targets:
-            target_file = f"{name}_target.fasta"
-            files[target_file] = fasta_text(f"{name}_target", targets)
+        query_file, target_file = f"{name}_query.fasta", f"{name}_target.fasta"
+        files[query_file] = fasta_text(f"{name}_query", queries)
+        files[target_file] = fasta_text(f"{name}_target", targets)
         query_bases = sum(len(bases) for bases, _ in queries)
-        target_bases = sum(len(bases) for bases, _ in targets) if targets else query_bases
+        target_bases = sum(len(bases) for bases, _ in targets)
         manifest.append({"name": name, "description": case["description"], "query": query_file,
                          "target": target_file, "queries": len(queries),
-                         "targets": len(targets) if targets else len(queries),
+                         "targets": len(targets),
                          "cells": query_bases * target_bases})
-    files["manifest.json"] = (json.dumps({"generator": "actoralign-kernel-v2", "cases": manifest}, indent=2) + "\n").encode()
+    files["manifest.json"] = (json.dumps({"generator": "actoralign-kernel-v3", "cases": manifest}, indent=2) + "\n").encode()
     return files
 
 

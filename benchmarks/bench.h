@@ -1,7 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <filesystem>
+#include <format>
+#include <map>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -65,27 +69,51 @@ inline bool scoring_linear(Scoring scoring) {
 
 std::vector<LibKernel> lib_kernels();
 
-inline std::vector<Dataset> dataset_discover(const std::filesystem::path &directory) {
-  std::vector<std::filesystem::path> files;
-  for (const auto &entry : std::filesystem::directory_iterator(directory))
-    if (entry.path().extension() == ".fasta")
-      files.push_back(entry.path());
-  std::ranges::sort(files);
-  std::vector<Dataset> datasets;
-  for (const auto &path : files) {
-    const std::string stem = path.stem().string();
-    if (stem.ends_with("_target"))
-      continue;
-    if (!stem.ends_with("_query")) {
-      datasets.push_back({stem, fasta_load(path.string()), fasta_load(path.string())});
-      continue;
-    }
-    const std::string name = stem.substr(0, stem.size() - 6);
-    datasets.push_back({name,
-                        fasta_load(path.string()),
-                        fasta_load((directory / (name + "_target.fasta")).string())});
+// A case is named by its fields joined with '/'; a name that does not parse is fatal.
+inline std::vector<std::string> case_fields(const std::string &name, usize least, usize most) {
+  std::vector<std::string> fields;
+  for (const auto part : std::views::split(name, '/'))
+    fields.emplace_back(part.begin(), part.end());
+  if (fields.size() < least || fields.size() > most)
+    fatal("case {} has {} fields, expected {} to {}", name, fields.size(), least, most);
+  return fields;
+}
+
+template <typename Named, usize N>
+const Named &case_named(const Named (&table)[N], std::string_view kind, std::string_view name) {
+  std::string known;
+  for (const Named &entry : table) {
+    if (name == entry.name)
+      return entry;
+    known += std::format(" {}", entry.name);
   }
-  return datasets;
+  fatal("unknown {} {}; one of{}", kind, name, known);
+}
+
+// "batch16" with prefix "batch" is 16.
+inline usize case_number(std::string_view field, std::string_view prefix) {
+  usize value = 0;
+  const std::string_view digits = field.substr(std::min(prefix.size(), field.size()));
+  const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), value);
+  if (!field.starts_with(prefix) || digits.empty() || parsed.ec != std::errc{} ||
+      parsed.ptr != digits.data() + digits.size())
+    fatal("expected {}N, got {}", prefix, field);
+  return value;
+}
+
+// Loads `<name>_query.fasta` and `<name>_target.fasta` from the directory once per name.
+inline const Dataset &dataset_get(std::map<std::string, Dataset> *loaded,
+                                  const std::filesystem::path &directory,
+                                  const std::string &name) {
+  const auto found = loaded->find(name);
+  if (found != loaded->end())
+    return found->second;
+  return loaded
+      ->emplace(name,
+                Dataset{name,
+                        fasta_load((directory / (name + "_query.fasta")).string()),
+                        fasta_load((directory / (name + "_target.fasta")).string())})
+      .first->second;
 }
 
 inline u64 dataset_cells(const Dataset &dataset) {
@@ -116,6 +144,14 @@ inline std::string option_take(int *argc,
     return value;
   }
   return fallback;
+}
+
+// Every "--name=value" of argv, removed from it, in order.
+inline std::vector<std::string> option_take_all(int *argc, char **argv, std::string_view name) {
+  std::vector<std::string> values;
+  for (std::string value; !(value = option_take(argc, argv, name, "")).empty();)
+    values.push_back(value);
+  return values;
 }
 
 } // namespace actoralign

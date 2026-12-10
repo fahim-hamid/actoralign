@@ -706,7 +706,7 @@ HWY_NOINLINE void kernel_striped(Seq query,
   const ArenaTemp frame(arena);
   Striped<Score, Linear> s = striped_setup<Score, Linear>(query, targets, scoring, mode, arena);
   // Two targets run as chains for linear gaps; an affine pair measured no faster on long
-  // stripes and slower on short ones (KERNEL-ANALYSIS.md, 2026-11-05).
+  // stripes and slower on short ones.
   constexpr usize CHAINS = Linear ? 2 : 1;
   for (usize first = 0; first < targets.size(); first += CHAINS) {
     const usize count = std::min(CHAINS, targets.size() - first);
@@ -2088,7 +2088,7 @@ HWY_EXPORT(simd_score);
 HWY_EXPORT(simd_score_bytes);
 HWY_EXPORT(simd_trace_fill);
 
-static constexpr i32 SATURATED = std::numeric_limits<i32>::max();
+static constexpr i32 SATURATED = SCORE_SATURATED;
 static constexpr usize INITIAL_BAND = 63;
 
 // The kernels of a batch as scored: a pinned kernel runs both passes, an automatic batch is
@@ -2143,6 +2143,17 @@ void score_batch_as(Kernel kernel,
   HWY_DYNAMIC_DISPATCH(simd_score)(wide, narrow, query, targets, scoring, mode, arena, output);
   if (narrow)
     redo_saturated(kernel, false, query, targets, scoring, mode, arena, output);
+}
+
+void score_batch_bytes(Kernel kernel,
+                       Seq query,
+                       Seqs targets,
+                       Scoring scoring,
+                       Arena *arena,
+                       std::span<AlignScore> output) {
+  const Kernel bytes = batch_kernels(kernel, query, targets, scoring, Mode::Local).bytes;
+  HWY_DYNAMIC_DISPATCH(simd_score_bytes)(
+      bytes, query, targets, scoring, Mode::Local, arena, output);
 }
 
 void score_batch(Kernel kernel,

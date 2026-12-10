@@ -1,5 +1,7 @@
 .git
 .jj
+.cache
+.DS_Store
 build
 build-*
 benchmark-results
